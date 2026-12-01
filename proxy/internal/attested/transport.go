@@ -6,7 +6,6 @@ package attested
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"log"
@@ -87,22 +86,18 @@ type RATLSTransport struct {
 	// behaviour: digest pins only.
 	Deps *DepSet
 
-	// getClientCert presents THIS enclave's attested client certificate when
-	// a tool enclave asks for one (ingress mutual RA-TLS on the callee).
-	// Built once and reused: the callback mints a fresh certificate per
-	// connection, bound to that handshake's channel binder. Nil off platform
-	// (no manager to mint from), which leaves the dial server-auth only —
-	// exactly today's behaviour, so a tool that does not require a client
-	// certificate is unaffected.
+	// id is THIS enclave's attested identity, presented when a tool enclave
+	// asks for one (ingress mutual RA-TLS on the callee). The manager keeps
+	// the identity key and makes the connection with it
+	// (EgressIdentity.ConnectCompat), so this container never holds it. Nil
+	// off platform (no manager), which leaves the dial server-auth only, so a
+	// tool that does not require a client certificate is unaffected.
 	//
 	// This is what lets a callee identify the CALLER by attestation instead
-	// of a shared secret: the minted certificate carries this workload's app
-	// id (OID 3.6) and code hash (OID 3.2), which the callee's enclave-os
-	// verifies and republishes as X-Privasys-Peer-*.
-	getClientCert func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
-	// clientEvidence proves the presented identity on a connection when the
-	// callee requires it (RA-TLS v2 mutual leg). Nil off platform.
-	clientEvidence rc.ClientEvidenceSource
+	// of a shared secret: the certificate carries this workload's app id and
+	// code hash, which the callee's enclave-os verifies and republishes as
+	// X-Privasys-Peer-*.
+	id *rc.EgressIdentity
 
 	// pool multiplexes requests over verified connections (built lazily;
 	// dialVerified is the only way a connection enters it).
@@ -153,12 +148,9 @@ func (t *RATLSTransport) CloseIdleConnections() {
 func NewRATLSTransport() *RATLSTransport {
 	t := &RATLSTransport{Timeout: 15 * time.Second}
 	if mgrURL := os.Getenv("PRIVASYS_MANAGER_URL"); mgrURL != "" {
-		// The manager mints the identity (no evidence in it) and quotes it per
-		// connection; both are fetched lazily, so off-platform dials stay
-		// server-auth only.
-		id := rc.NewEgressIdentity(mgrURL, os.Getenv("PRIVASYS_CONTAINER_TOKEN"))
-		t.getClientCert = id.GetClientCertificate
-		t.clientEvidence = id.ClientEvidence
+		// The manager keeps the identity and makes attested connections with
+		// it; off-platform dials stay server-auth only.
+		t.id = rc.NewEgressIdentity(mgrURL, os.Getenv("PRIVASYS_CONTAINER_TOKEN"))
 	}
 	return t
 }
@@ -285,17 +277,19 @@ func (t *RATLSTransport) dialVerified(_ context.Context, _ string, addr string) 
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	cli, err := rc.Connect(host, port, &rc.Options{
-		ServerName: host,
-		Timeout:    timeout,
-		// Challenge mode (the default): the callee's evidence is bound to this
-		// connection's exporter value and a fresh context, so a replayed
-		// quote or an intercepted session cannot pass verification.
-		// Mutual leg: answer a callee that requires an attested client
-		// identity. Nil off platform, leaving the dial server-auth only.
-		GetClientCertificate: t.getClientCert,
-		ClientEvidence:       t.clientEvidence,
-	})
+	// Challenge mode (the default): the callee's evidence is bound to the
+	// connection's exporter value and a fresh context, so a replayed quote or
+	// an intercepted session cannot pass verification.
+	opts := &rc.Options{ServerName: host, Timeout: timeout}
+	var cli *rc.Client
+	if t.id != nil {
+		// On the platform the manager makes the connection with this
+		// enclave's identity (the old flow only on a host before
+		// tdx-v0.2.157).
+		cli, err = t.id.ConnectCompat(host, port, opts)
+	} else {
+		cli, err = rc.Connect(host, port, opts)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ratls: connect %s: %w", host, err)
 	}
@@ -344,7 +338,7 @@ func (t *RATLSTransport) dialVerified(_ context.Context, _ string, addr string) 
 	// The host is now a proven app: keep the finding for whoever needs to
 	// know which app answers there (PeerAppID).
 	t.recordPeer(host, rc.AppIDFromCert(info))
-	return cli.Conn(), nil
+	return cli.NetConn(), nil
 }
 
 // orUnset renders an empty digest readably in refusal messages.
