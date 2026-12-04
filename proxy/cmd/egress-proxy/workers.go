@@ -435,6 +435,9 @@ func (m *WorkerManager) start(w *Worker) {
 	log.Printf("[workers] %s: dsh started (pid %d, port %d, uid %d, subject %.8s…)", w.Key, cmd.Process.Pid, w.Port, w.UID, w.Subject)
 	go func() {
 		err := cmd.Wait()
+		if t, ok := cmd.Stdout.(*tokenRedactor); ok {
+			t.Flush()
+		}
 		log.Printf("[workers] %s: dsh exited: %v", w.Key, err)
 		close(w.exited)
 		if !w.isReady() {
@@ -787,6 +790,7 @@ func (m *WorkerManager) command(w *Worker) (*exec.Cmd, error) {
 		env["NO_PROXY"], env["no_proxy"] = noProxy, noProxy
 	}
 	delete(env, "PRIVASYS_CONTAINER_TOKEN") // the runtime's credential is the proxy's, never a worker's
+	delete(env, smokeTokenEnv)              // nor is the boot smoke's
 	delete(env, "HARNESS_WORKERS")
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)

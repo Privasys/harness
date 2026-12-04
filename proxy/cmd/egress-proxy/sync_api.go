@@ -17,7 +17,10 @@ import (
 	"github.com/Privasys/attested-harness/proxy/internal/capability"
 )
 
-func registerSyncAPI(mux *http.ServeMux, syncer *capability.Syncer) {
+// registerSyncAPI mounts the mirror's routes. With one dsh per user each worker
+// has its own mirror, and the process-wide one is not for anybody to run
+// (wholeProcess false): only the boot question is left.
+func registerSyncAPI(mux *http.ServeMux, syncer *capability.Syncer, wholeProcess bool) {
 	mux.HandleFunc("GET /storage/ready", func(w http.ResponseWriter, _ *http.Request) {
 		if syncer.Ready() {
 			writeJSON(w, http.StatusOK, map[string]bool{"ready": true})
@@ -25,6 +28,9 @@ func registerSyncAPI(mux *http.ServeMux, syncer *capability.Syncer) {
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]bool{"ready": false})
 	})
+	if !wholeProcess {
+		return
+	}
 	mux.HandleFunc("GET /storage/sync", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, syncer.Status())
 	})

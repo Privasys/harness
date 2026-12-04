@@ -55,7 +55,7 @@ func driveAIAuthorization(host, sub string) string {
 // means the call cannot name a payer, so a priced one must not be sent.
 func actForUser(req *http.Request, host, sub string) error {
 	if sub == "" {
-		return nil
+		return decorateSpend(req, sub) // names nobody
 	}
 	if auth := driveAIAuthorization(host, sub); auth != "" {
 		req.Header.Set("Authorization", auth)

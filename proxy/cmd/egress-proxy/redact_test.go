@@ -24,6 +24,12 @@ func TestTokenRedactor(t *testing.T) {
 	if out.String() != want {
 		t.Fatalf("got %q", out.String())
 	}
+	_, _ = r.Write([]byte(" ?token=abc"))
+	r.Flush()
+	r.Flush()
+	if got := strings.TrimPrefix(out.String(), want); got != "tail ?token=…\n" {
+		t.Fatalf("the last line of a process that ended: %q", got)
+	}
 	out.Reset()
 	r = &tokenRedactor{out: &out}
 	if _, err := r.Write([]byte(strings.Repeat("x", maxRedactLine+10))); err != nil || out.Len() != maxRedactLine+10 {

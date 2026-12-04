@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"time"
 )
 
@@ -63,6 +64,10 @@ var waitDeclared = func(context.Context) {}
 // declaredWait is how long a catalogue call waits: the first load is retried
 // every second, and a manager busy with a restart can take a few tries.
 const declaredWait = 30 * time.Second
+
+// toolNameRE is a tool's name as it goes into the tool app's path: one segment,
+// never a way to another route of the app.
+var toolNameRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 
 // mcpShim handles one JSON-RPC message for the tool app at host.
 func mcpShim(w http.ResponseWriter, r *http.Request, client *http.Client, toolName, host string) {
@@ -152,7 +157,7 @@ func mcpShim(w http.ResponseWriter, r *http.Request, client *http.Client, toolNa
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 		}
-		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
+		if err := json.Unmarshal(req.Params, &p); err != nil || !toolNameRE.MatchString(p.Name) {
 			rpcError(w, req.ID, -32602, "invalid params")
 			return
 		}

@@ -247,6 +247,14 @@ export HARNESS_WORKERS="${HARNESS_WORKERS:-1}"
 if [[ "$HARNESS_WORKERS" == "1" ]]; then
   echo "[harness] per-user scratch under $HARNESS_USERS_DIR ($(stat -f -c %T "$HARNESS_USERS_DIR")), skills from $HARNESS_SEED_SKILLS"
 fi
+# The proxy answers only callers it knows. The boot smoke below belongs to no
+# user, so it gets a token of its own: for the model route only, and void once
+# the smoke is over. Given to those two processes, never exported.
+SMOKE_TOKEN=""
+if [[ -z "${HARNESS_SKIP_BOOT_SMOKE:-}" ]]; then
+  SMOKE_TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+fi
+HARNESS_SMOKE_TOKEN="$SMOKE_TOKEN" \
 EGRESS_PROXY_LISTEN=127.0.0.1:9411 \
 EGRESS_FORWARD_LISTEN=127.0.0.1:9412 \
 INGRESS_LISTEN="0.0.0.0:${PORT}" \
@@ -359,7 +367,7 @@ if [[ -z "${HARNESS_SKIP_BOOT_SMOKE:-}" ]]; then
   # source tree, and writing to the real store left its prompt sitting in the
   # user's history on every boot — a fresh harness opened showing a "dsh"
   # workspace and somebody else's conversation. A fresh harness must look fresh.
-  SMOKE=$(cd "$WORKSPACE_ROOT" && timeout 240 node /dsh/apps/cli/lib/bin.js --profile headless \
+  SMOKE=$(cd "$WORKSPACE_ROOT" && DEEPSEEK_API_KEY="$SMOKE_TOKEN" timeout 240 node /dsh/apps/cli/lib/bin.js --profile headless \
     --patch /app/profile.cordis.yml --patch /app/smoke.cordis.yml \
     "Reply with exactly: ONPLATFORM MODEL OK. Do not use any tools." 2>&1 | tail -3 || true)
   if grep -q "ONPLATFORM MODEL OK" <<<"$SMOKE"; then
@@ -367,6 +375,11 @@ if [[ -z "${HARNESS_SKIP_BOOT_SMOKE:-}" ]]; then
   else
     echo "[harness] boot smoke FAIL (non-fatal): ${SMOKE}"
   fi
+  # The header goes in on stdin: a command line can be read by every process.
+  printf 'Authorization: Bearer %s\n' "$SMOKE_TOKEN" |
+    curl -sf --max-time 5 -o /dev/null -X POST -H @- http://127.0.0.1:9411/smoke/done ||
+    echo "[harness] boot smoke: its token was not withdrawn; it lapses by itself"
+  SMOKE_TOKEN=""
 fi
 
 TRUST=()

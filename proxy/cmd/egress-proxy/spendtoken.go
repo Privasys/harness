@@ -80,10 +80,7 @@ func initSpendSigner(onPlatform bool) {
 // not be sent then, a free one may. The error is spend.ErrNoConsent when the
 // user has not allowed this harness to spend, errPayerUnknown otherwise.
 func decorateSpend(req *http.Request, sub string) error {
-	if sub == "" {
-		return nil // the harness's own call (the boot smoke): it pays as itself
-	}
-	if spendSigner == nil {
+	if sub == "" || spendSigner == nil {
 		if spendRequired {
 			return errPayerUnknown
 		}

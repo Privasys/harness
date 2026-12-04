@@ -15,8 +15,11 @@
 // Routes:
 //
 //	GET  /healthz                 liveness + current dependency fold
-//	ANY  /model/<path>            -> https://$HARNESS_MODEL_HOST/<path>
-//	ANY  /tool/{name}/<path>      -> https://<host from $HARNESS_TOOL_HOSTS>/<path>
+//	POST /model/v1/messages       -> https://$HARNESS_MODEL_HOST/v1/messages
+//	ANY  /tool/{name}/mcp         MCP over the tool app at $HARNESS_TOOL_HOSTS
+//
+// Every route but /healthz and /storage/ready needs a worker's token
+// (egressgate.go).
 //
 // Every upstream dial is attested per request (fresh challenge nonce, quote
 // verification, declared-dependency gate, mutual client cert when the callee
@@ -36,7 +39,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	neturl "net/url"
@@ -114,18 +116,12 @@ func envOr(k, d string) string {
 	return d
 }
 
-// forward re-issues the inbound request against https://<host><path> over the
-// attested client and streams the response back. The upstream transport does
-// the whole trust dance; this function only rewrites the target.
-func forward(w http.ResponseWriter, r *http.Request, client *http.Client, host, path string, repro bool) {
-	if path == "" || path[0] != '/' {
-		path = "/" + path
-	}
-	url := "https://" + host + path
-	if r.URL.RawQuery != "" {
-		url += "?" + r.URL.RawQuery
-	}
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, url, r.Body)
+// forwardModel re-issues the model request against https://<host><path> over
+// the attested client and streams the response back, for sub. The upstream
+// transport does the whole trust dance; this function only rewrites the
+// target. r's headers are the ones the model route chose (modelHeaders).
+func forwardModel(w http.ResponseWriter, r *http.Request, client *http.Client, host, path, sub string) {
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, "https://"+host+path, r.Body)
 	if err != nil {
 		http.Error(w, fmt.Sprintf(`{"error":"egress-proxy: build request: %v"}`, err), http.StatusBadGateway)
 		return
@@ -143,9 +139,7 @@ func forward(w http.ResponseWriter, r *http.Request, client *http.Client, host, 
 	// in-proxy policy) cannot read. Plaintext end-to-end.
 	req.Header.Del("Accept-Encoding")
 	req.Host = host
-	if repro {
-		injectReproOptIn(req)
-	}
+	injectReproOptIn(req)
 	resp, err := client.Do(req)
 	if err != nil {
 		// Attestation refusals land here: surface the exact verdict to the
@@ -155,22 +149,16 @@ func forward(w http.ResponseWriter, r *http.Request, client *http.Client, host, 
 		// the status, never our body), and the success path's "model leg"
 		// line never runs, so the logs look like no request happened at all.
 		// That combination cost a full day's debugging on 2026-09-05.
-		log.Printf("[egress-proxy] %s leg REFUSED: %s %s -> %v",
-			map[bool]string{true: "model", false: "tool"}[repro], r.Method, host, err)
-		if repro {
-			// The model leg's body reaches the person in the chat: shape it
-			// so dsh shows OUR verdict, not its provider's generic line
-			// (modelerror.go).
-			writeJSONBytes(w, http.StatusBadGateway, refusedModelLegBody(err))
-			return
-		}
-		http.Error(w, fmt.Sprintf(`{"error":"egress-proxy: %v"}`, err), http.StatusBadGateway)
+		log.Printf("[egress-proxy] model leg REFUSED: %s %s -> %v", r.Method, host, err)
+		// The body reaches the person in the chat: shape it so dsh shows OUR
+		// verdict, not its provider's generic line (modelerror.go).
+		writeJSONBytes(w, http.StatusBadGateway, refusedModelLegBody(err))
 		return
 	}
 	defer resp.Body.Close()
 	body := resp.Body
 	rewritten := false
-	if repro && resp.StatusCode >= 400 {
+	if resp.StatusCode >= 400 {
 		// A refused model leg used to log its status alone, and dsh shows
 		// the user a generic "API key is invalid" for any 4xx, so the
 		// callee's reason was visible nowhere. Errors are small JSON
@@ -184,26 +172,19 @@ func forward(w http.ResponseWriter, r *http.Request, client *http.Client, host, 
 			// An unattended run must not go on against an account that
 			// says no: the routine engine pauses the holder's agents when
 			// the refused session is a run's (routines.go).
-			modelPaymentRefused(subjectOfEgress(r), strings.TrimSpace(r.Header.Get(sessionHeader)))
+			modelPaymentRefused(sub, strings.TrimSpace(r.Header.Get(sessionHeader)))
 		}
-		if resp.StatusCode == http.StatusPaymentRequired && spendConsentMissing(subjectOfEgress(r)) {
+		if resp.StatusCode == http.StatusPaymentRequired && spendConsentMissing(sub) {
 			// The leg went out unnamed because the holder never allowed
 			// this harness to spend: say that, and what to do, instead of
 			// the callee's "no billing account".
 			peek, rewritten = spendConsentBody(), true
 		}
 		body = io.NopCloser(bytes.NewReader(peek))
-	} else if repro {
+	} else {
 		log.Printf("[egress-proxy] model leg: %s %s -> %d %s", r.Method, path, resp.StatusCode, resp.Header.Get("Content-Type"))
-	} else if resp.StatusCode >= 400 {
-		// Tool legs were silent unless the DIAL was refused, so a shim that
-		// connected and then got a 401 mounted an EMPTY tool set and the agent
-		// simply reported having no such tool — indistinguishable, from the
-		// outside, from a tool that was never configured. Name the status.
-		log.Printf("[egress-proxy] tool leg: %s %s%s -> %d (the tool will mount with no capabilities)",
-			r.Method, host, path, resp.StatusCode)
 	}
-	if repro && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		body = newReproScanBody(resp.Body, modelCallOf(r))
 	}
 	for k, vs := range resp.Header {
@@ -236,8 +217,93 @@ func forward(w http.ResponseWriter, r *http.Request, client *http.Client, host, 
 	io.Copy(w, body)
 }
 
+// registerEgress mounts what a dsh worker may reach through this proxy.
+func registerEgress(mux *http.ServeMux, cfg config, client *http.Client) {
+	mux.HandleFunc("POST "+modelPath, func(w http.ResponseWriter, r *http.Request) {
+		if cfg.modelHost == "" {
+			http.Error(w, `{"error":"egress-proxy: HARNESS_MODEL_HOST not configured"}`, http.StatusNotImplemented)
+			return
+		}
+		// The acting user pays for inference (decision 2026-09-08), named from
+		// the worker's token, so it is read before the headers are chosen.
+		sub := subjectOfEgress(r)
+		smoke := bootSmoke.presentedBy(r)
+		// On the platform the credential is the attested identity and the
+		// spend token below: nothing dsh sends as a key travels. Off the
+		// platform the caller's key is the only credential.
+		r.Header = modelHeaders(r.Header, !cfg.onPlatform)
+		if cfg.onPlatform {
+			// The spend token + proof name the payer to CAI's runtime
+			// (spendtoken.go). Without one the turn is not sent.
+			// The proof's audience is the request's Host, and here that is
+			// still this proxy's loopback listener (dsh dialled 127.0.0.1):
+			// name the callee first, or CAI's runtime refuses the proof as
+			// "audience is not this host" and dsh shows "API key is
+			// invalid" (found 2026-09-09; forward() sets the same Host).
+			r.Host = cfg.modelHost
+			if refuseWhileLocked(w, sub) {
+				return
+			}
+			if !smoke { // the boot smoke is the harness's own call
+				if err := decorateSpend(r, sub); err != nil {
+					refuseUnpaidModelLeg(w, r, sub, err)
+					return
+				}
+			}
+		} else if forwardableAuthorization(r) == "" {
+			r.Header.Del("Authorization") // a worker's bearer never leaves this proxy
+		}
+		// The user's sampling pins and any armed replay ride the request
+		// (sampling.go); the call record they produce annotates the
+		// reproducibility trailer on the way back.
+		r = prepareModelCall(r, sampling, sub)
+		forwardModel(w, r, client, cfg.modelHost, strings.TrimPrefix(modelPath, "/model"), sub)
+	})
+	// dsh's time-context plugin asks, before each step, whether an armed
+	// replay pins the time text of that step (sampling.go); the worker is
+	// named by its own bearer, so it can only read its own user's plans.
+	mux.HandleFunc("GET /privasys/replay/time-context", func(w http.ResponseWriter, r *http.Request) {
+		sub := subjectOfEgress(r)
+		if sub == "" {
+			http.Error(w, `{"error":"egress-proxy: no subject"}`, http.StatusUnauthorized)
+			return
+		}
+		text, pinned := sampling.peekReplayTimeContext(sub, strings.TrimSpace(r.URL.Query().Get("session")))
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"pinned": pinned, "text": text})
+	})
+	mux.HandleFunc("/tool/{name}/mcp", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		// The harness's own access server (access.go) has no upstream: it
+		// reports and requests the user's approvals through the runtime.
+		if name == accessServerName {
+			accessShim(w, r)
+			return
+		}
+		// And its agents server (agents.go): the holder's agents, written
+		// into their Drive by the chat and mirrored back as workspaces.
+		if name == agentsServerName {
+			agentsShim(w, r)
+			return
+		}
+		host := cfg.toolHosts[name]
+		if host == "" {
+			http.Error(w, fmt.Sprintf(`{"error":"egress-proxy: unknown tool %q"}`, name), http.StatusNotFound)
+			return
+		}
+		// MCP (Streamable HTTP), so dsh's stock mcp-client mounts the tool app
+		// by configuration alone. A tool app's other routes are not reachable.
+		mcpShim(w, r, client, name, host)
+	})
+	// Anything else is a routing bug in the caller, never a passthrough.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"egress-proxy: unrouted path; only the model and /tool/{name}/mcp egress"}`, http.StatusNotFound)
+	})
+}
+
 func main() {
 	cfg := loadConfig()
+	bootSmoke.loadSmokeToken()
 
 	// Spend tokens: the key that names the paying user on every attested
 	// leg, published at the well-known path on the ingress port.
@@ -263,100 +329,7 @@ func main() {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, `{"status":"ok","component":"egress-proxy","dependency_fold":%q}`+"\n", deps.Fold())
 	})
-	mux.HandleFunc("/model/", func(w http.ResponseWriter, r *http.Request) {
-		if cfg.modelHost == "" {
-			http.Error(w, `{"error":"egress-proxy: HARNESS_MODEL_HOST not configured"}`, http.StatusNotImplemented)
-			return
-		}
-		// On-platform: drop dsh's Authorization bearer so CAI authenticates
-		// the harness as an attested app (mutual RA-TLS peer identity), not a
-		// token. Off platform the bearer is the only credential — keep it.
-		//
-		// The acting user pays for inference (decision 2026-09-08): the same
-		// relay-asserted subject the tool leg stamps is named here too, so
-		// CAI meters the turn to the user's own account instead of the
-		// harness app's. The header is set only from the measured binding —
-		// any value dsh or the model supplied is discarded first.
-		r.Header.Del("X-Privasys-On-Behalf-Of")
-		// Attributed BEFORE the bearer is dropped: in the per-user layout the
-		// bearer is the worker's own token and the only thing that names it.
-		sub := subjectOfEgress(r)
-		if cfg.onPlatform {
-			// On the platform the credential is the attested identity and the
-			// spend token below; nothing dsh sends as a key travels, whichever
-			// header its model adapter puts it in.
-			r.Header.Del("Authorization")
-			r.Header.Del("X-Api-Key")
-			// The spend token + proof name the payer to CAI's runtime
-			// (spendtoken.go). Without one the turn is not sent.
-			// The proof's audience is the request's Host, and here that is
-			// still this proxy's loopback listener (dsh dialled 127.0.0.1):
-			// name the callee first, or CAI's runtime refuses the proof as
-			// "audience is not this host" and dsh shows "API key is
-			// invalid" (found 2026-09-09; forward() sets the same Host).
-			r.Host = cfg.modelHost
-			if refuseWhileLocked(w, sub) {
-				return
-			}
-			if err := decorateSpend(r, sub); err != nil {
-				refuseUnpaidModelLeg(w, r, sub, err)
-				return
-			}
-		} else if forwardableAuthorization(r) == "" {
-			r.Header.Del("Authorization") // a worker's bearer never leaves this proxy
-		}
-		// The user's sampling pins and any armed replay ride the request
-		// (sampling.go); the call record they produce annotates the
-		// reproducibility trailer on the way back.
-		r = prepareModelCall(r, sampling, sub)
-		forward(w, r, client, cfg.modelHost, strings.TrimPrefix(r.URL.Path, "/model"), true)
-	})
-	// dsh's time-context plugin asks, before each step, whether an armed
-	// replay pins the time text of that step (sampling.go); the worker is
-	// named by its own bearer, so it can only read its own user's plans.
-	mux.HandleFunc("GET /privasys/replay/time-context", func(w http.ResponseWriter, r *http.Request) {
-		sub := subjectOfEgress(r)
-		if sub == "" {
-			http.Error(w, `{"error":"egress-proxy: no subject"}`, http.StatusUnauthorized)
-			return
-		}
-		text, pinned := sampling.peekReplayTimeContext(sub, strings.TrimSpace(r.URL.Query().Get("session")))
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"pinned": pinned, "text": text})
-	})
-	mux.HandleFunc("/tool/", func(w http.ResponseWriter, r *http.Request) {
-		rest := strings.TrimPrefix(r.URL.Path, "/tool/")
-		name, path, _ := strings.Cut(rest, "/")
-		// The harness's own access server (access.go) has no upstream: it
-		// reports and requests the user's approvals through the runtime.
-		if name == accessServerName && path == "mcp" {
-			accessShim(w, r)
-			return
-		}
-		// And its agents server (agents.go): the holder's agents, written
-		// into their Drive by the chat and mirrored back as workspaces.
-		if name == agentsServerName && path == "mcp" {
-			agentsShim(w, r)
-			return
-		}
-		host := cfg.toolHosts[name]
-		if host == "" {
-			http.Error(w, fmt.Sprintf(`{"error":"egress-proxy: unknown tool %q"}`, name), http.StatusNotFound)
-			return
-		}
-		// /tool/{name}/mcp speaks MCP (Streamable HTTP) so dsh's stock
-		// mcp-client mounts the tool app by configuration alone; any other
-		// path forwards verbatim for direct callers.
-		if path == "mcp" {
-			mcpShim(w, r, client, name, host)
-			return
-		}
-		forward(w, r, client, host, "/"+path, false)
-	})
-	// Anything else is a routing bug in the caller, never a passthrough.
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, `{"error":"egress-proxy: unrouted path; only /model/* and /tool/{name}/* egress"}`, http.StatusNotFound)
-	})
+	registerEgress(mux, cfg, client)
 
 	log.Printf("[egress-proxy] listening on %s (model=%s tools=%d on_platform=%v deps_enabled=%v)",
 		cfg.listenAddr, cfg.modelHost, len(cfg.toolHosts), cfg.onPlatform, deps.Enabled())
@@ -523,7 +496,7 @@ func main() {
 		// still sends nothing — the cost of the shorter tick is a walk.
 		syncer.Start(15 * time.Second)
 	}
-	registerSyncAPI(mux, syncer)
+	registerSyncAPI(mux, syncer, mgr == nil)
 
 	// The governed fast path for everything that is not an attested peer
 	// call. Started before ingress so the shell's HTTP_PROXY is answerable
@@ -543,7 +516,7 @@ func main() {
 		go serveIngress(cfg, deps, store, stamp, broker, legs, syncer, meter, mgr)
 	}
 
-	if err := http.ListenAndServe(cfg.listenAddr, mux); err != nil {
+	if err := http.ListenAndServe(cfg.listenAddr, egressGate(mux)); err != nil {
 		log.Fatalf("[egress-proxy] listen: %v", err)
 	}
 }
@@ -556,17 +529,6 @@ type upstreamKey struct{}
 
 // ingressTokenKey carries the chosen worker's ingress token alongside.
 type ingressTokenKey struct{}
-
-// isLoopbackPeer reports whether a connection came from inside this
-// container's network namespace rather than from the enclave manager.
-func isLoopbackPeer(remoteAddr string) bool {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		host = remoteAddr
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
 
 func serveIngress(cfg config, deps *attested.DepSet, store *policy.Store, stamp *stamper, broker *capability.Broker, legs []resourceLeg, syncer *capability.Syncer, meter *spendMeter, mgr *WorkerManager) {
 	listen, upstream := cfg.ingressListen, cfg.dshUpstream
@@ -795,14 +757,6 @@ func serveIngress(cfg config, deps *attested.DepSet, store *policy.Store, stamp 
 			http.Error(w, "not found", http.StatusNotFound)
 		})
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			// The subject is the relay's assertion, and the relay reaches
-			// this port from the enclave manager's address. A connection from
-			// INSIDE the container (a worker's shell on loopback) is not the
-			// relay, whatever header it sends: strip the claim so such a
-			// caller is anonymous and can reach only the public shell.
-			if isLoopbackPeer(r.RemoteAddr) {
-				r.Header.Del("X-Privasys-Sub")
-			}
 			// Only this process adds the worker token dsh checks.
 			r.Header.Del("X-Privasys-Ingress-Token")
 			if ui.redirect(w, r) {
@@ -842,7 +796,7 @@ func serveIngress(cfg config, deps *attested.DepSet, store *policy.Store, stamp 
 			rp.ServeHTTP(w, r.WithContext(ctx))
 		})
 		log.Printf("[ingress] listening on %s -> per-user dsh workers", listen)
-		if err := http.ListenAndServe(listen, mux); err != nil {
+		if err := http.ListenAndServe(listen, ingressGuard(mux, isOwnAddress)); err != nil {
 			log.Fatalf("[ingress] listen: %v", err)
 		}
 		return

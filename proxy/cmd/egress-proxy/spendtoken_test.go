@@ -53,11 +53,12 @@ func TestDecorateSpendSaysWhoPaysOrWhyNot(t *testing.T) {
 	if err := decorateSpend(req(), "user"); !errors.Is(err, errPayerUnknown) {
 		t.Fatalf("no signer on the platform: err=%v", err)
 	}
-	// The harness's own call, and a harness off the platform.
-	if err := decorateSpend(req(), ""); err != nil {
-		t.Fatalf("own call: %v", err)
+	// A caller nobody knows is nobody's bill.
+	withIssuer(t, http.StatusOK)
+	if err := decorateSpend(req(), ""); !errors.Is(err, errPayerUnknown) {
+		t.Fatalf("no subject on the platform: %v", err)
 	}
-	spendRequired = false
+	spendSigner, spendRequired = nil, false
 	if err := decorateSpend(req(), "user"); err != nil {
 		t.Fatalf("off platform: %v", err)
 	}
@@ -102,5 +103,8 @@ func TestPricedToolNeedsAPayer(t *testing.T) {
 	withIssuer(t, http.StatusOK)
 	if _, _, _, err := callTool(in, tool.Client(), host, "search", []byte(`{}`), "5 credits", "user"); err != nil || calls != 2 {
 		t.Fatalf("priced with consent: err=%v calls=%d", err, calls)
+	}
+	if _, _, _, err := callTool(in, tool.Client(), host, "search", []byte(`{}`), "5 credits", ""); !errors.As(err, &unpaid) || calls != 2 {
+		t.Fatalf("priced, no subject: err=%v calls=%d", err, calls)
 	}
 }
