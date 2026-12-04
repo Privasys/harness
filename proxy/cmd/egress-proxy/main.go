@@ -295,6 +295,9 @@ func main() {
 			// "audience is not this host" and dsh shows "API key is
 			// invalid" (found 2026-09-09; forward() sets the same Host).
 			r.Host = cfg.modelHost
+			if refuseWhileLocked(w, sub) {
+				return
+			}
 			if err := decorateSpend(r, sub); err != nil {
 				refuseUnpaidModelLeg(w, r, sub, err)
 				return

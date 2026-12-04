@@ -80,6 +80,15 @@ func spendConsentBody() []byte {
 			allowSpendingHint)
 }
 
+// filesLockedBody answers a turn that was not sent because the person's
+// working files are locked: the worker then runs on a scratch that is wiped
+// when it stops, so work done there would be lost.
+func filesLockedBody() []byte {
+	return modelErrorBody("files_locked",
+		"Your files are locked, so your message was not sent. Unlock them with your Privasys wallet: "+
+			"use the button above the message box, or open Settings, Storage.")
+}
+
 // payerUnknownBody answers a turn that was not sent because the identity
 // provider could not say who pays.
 func payerUnknownBody() []byte {

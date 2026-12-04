@@ -6,6 +6,7 @@ package main
 import (
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,6 +90,20 @@ func (m *WorkerManager) openHolderFolder(w *Worker) {
 // runtime status, "unavailable", or "" when no worker runs. Set in main.go
 // with the worker manager; "" in the single-worker layout.
 var holderStateOf = func(string) string { return "" }
+
+// refuseWhileLocked answers a model call of a person whose working files are
+// locked, and reports whether it did. The folder opens as soon as their
+// wallet sends the key again: the worker restarts on it (events.go).
+func refuseWhileLocked(w http.ResponseWriter, sub string) bool {
+	if sub == "" || holderStateOf(sub) != "locked" {
+		return false
+	}
+	log.Printf("[egress-proxy] model leg: not sent, the working files of %.8s… are locked", sub)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusLocked)
+	_, _ = w.Write(filesLockedBody())
+	return true
+}
 
 func (w *Worker) setHolderState(state string) {
 	w.mu.Lock()

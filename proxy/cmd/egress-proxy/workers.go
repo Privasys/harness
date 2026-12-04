@@ -791,8 +791,11 @@ func (m *WorkerManager) command(w *Worker) (*exec.Cmd, error) {
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
+	// One writer for both, so exec never runs two copies at once.
+	out := &tokenRedactor{out: os.Stderr}
+	cmd.Stdout, cmd.Stderr = out, out
+	// A grandchild that keeps the pipe open must not hold Wait back.
+	cmd.WaitDelay = 5 * time.Second
 	setProcessGroup(cmd)
 	return cmd, nil
 }
