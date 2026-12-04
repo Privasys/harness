@@ -5,11 +5,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"time"
 )
 
 // MCP shim: /tool/{name}/mcp serves the Model Context Protocol (Streamable
@@ -52,6 +54,14 @@ type upstreamTool struct {
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"input_schema"`
 }
+
+// waitDeclared holds a catalogue call while the service has no declared peers
+// yet (attested.DepSet.WaitDeclared). Set in main.go.
+var waitDeclared = func(context.Context) {}
+
+// declaredWait is how long a catalogue call waits: the first load is retried
+// every second, and a manager busy with a restart can take a few tries.
+const declaredWait = 30 * time.Second
 
 // mcpShim handles one JSON-RPC message for the tool app at host.
 func mcpShim(w http.ResponseWriter, r *http.Request, client *http.Client, toolName, host string) {
@@ -106,6 +116,9 @@ func mcpShim(w http.ResponseWriter, r *http.Request, client *http.Client, toolNa
 	case "ping":
 		rpcResult(w, req.ID, map[string]any{})
 	case "tools/list":
+		// A worker asks once, as it starts: answered before the declared set
+		// has loaded, it would mount the tool without its capabilities.
+		waitDeclared(r.Context())
 		tools, err := fetchCatalogue(r, client, host, sub)
 		if err != nil {
 			// This was SILENT, and it is the failure that matters most: the

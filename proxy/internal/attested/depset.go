@@ -1,6 +1,7 @@
 package attested
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -96,6 +97,22 @@ func NewDepSet() *DepSet {
 			Timeout:   10 * time.Second,
 			Transport: &http.Transport{Proxy: nil},
 		},
+	}
+}
+
+// WaitDeclared waits until the set names a peer, until the limit or until ctx
+// ends. Off the platform there is nothing to wait for.
+func (d *DepSet) WaitDeclared(ctx context.Context, limit time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	t := time.NewTicker(100 * time.Millisecond)
+	defer t.Stop()
+	for d.onPlatform() && !d.Enabled() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 	}
 }
 

@@ -256,6 +256,7 @@ func main() {
 	// dial re-runs the gate against the new set.
 	deps.OnChange = transport.CloseIdleConnections
 	deps.Start(time.Minute)
+	waitDeclared = func(ctx context.Context) { deps.WaitDeclared(ctx, declaredWait) }
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Minute}
 
 	mux := http.NewServeMux()

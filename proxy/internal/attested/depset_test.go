@@ -278,3 +278,35 @@ func TestAnEvictedPoolNeverServesALaterRequest(t *testing.T) {
 		t.Fatalf("%d dials, want a new one after the eviction", n)
 	}
 }
+
+// A catalogue call waits for the first declared peer, past an empty set, and
+// for no longer than its limit.
+func TestWaitDeclared(t *testing.T) {
+	d, m := platformDeps(t)
+	m.set(200, `{}`)
+	if err := d.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	d.WaitDeclared(context.Background(), 200*time.Millisecond)
+	if waited := time.Since(start); waited < 200*time.Millisecond || waited > 5*time.Second {
+		t.Fatalf("an empty set: waited %v", waited)
+	}
+	done := make(chan struct{})
+	go func() { d.WaitDeclared(context.Background(), time.Minute); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("did not wait")
+	case <-time.After(150 * time.Millisecond):
+	}
+	m.set(200, declaredSet)
+	if err := d.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("still waiting with a declared set")
+	}
+	(&DepSet{}).WaitDeclared(context.Background(), time.Minute) // off the platform: at once
+}
