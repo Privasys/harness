@@ -287,18 +287,18 @@ func main() {
 			// header its model adapter puts it in.
 			r.Header.Del("Authorization")
 			r.Header.Del("X-Api-Key")
-			if sub != "" {
-				r.Header.Set("X-Privasys-On-Behalf-Of", sub)
-			}
 			// The spend token + proof name the payer to CAI's runtime
-			// (spendtoken.go); the header above is the transitional twin.
+			// (spendtoken.go). Without one the turn is not sent.
 			// The proof's audience is the request's Host, and here that is
 			// still this proxy's loopback listener (dsh dialled 127.0.0.1):
 			// name the callee first, or CAI's runtime refuses the proof as
 			// "audience is not this host" and dsh shows "API key is
 			// invalid" (found 2026-09-09; forward() sets the same Host).
 			r.Host = cfg.modelHost
-			decorateSpend(r, sub)
+			if err := decorateSpend(r, sub); err != nil {
+				refuseUnpaidModelLeg(w, r, sub, err)
+				return
+			}
 		} else if forwardableAuthorization(r) == "" {
 			r.Header.Del("Authorization") // a worker's bearer never leaves this proxy
 		}

@@ -14,12 +14,10 @@ package main
 // a leaked proof is worth one call to one host for one minute.
 //
 // The user consented once, in the wallet, to "Privasys Harness may spend
-// my credits, up to N a month". Without that consent the identity provider
-// refuses the token and the leg goes out unnamed: the callee then bills the
-// harness as an app (its owner) or refuses, exactly as before this shipped.
-// During the dual run the transitional X-Privasys-On-Behalf-Of header still
-// travels beside the token; it is removed once every callee reads the
-// runtime-asserted payer.
+// my credits, up to N a month". Without that consent, or while the identity
+// provider cannot say, a paid leg is not sent at all: a leg that names nobody
+// is billed to the harness app, that is to its owner. Free tool calls still
+// go out and name the user as before.
 
 import (
 	"context"
@@ -27,6 +25,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,7 +37,14 @@ var (
 	// spendNoConsent throttles the "no consent" log per subject so a user
 	// who never allowed spending does not flood the log every turn.
 	spendNoConsent sync.Map // sub → time.Time
+	// spendRequired is set on the platform, where a paid leg must name its
+	// payer. Off platform nothing is billed.
+	spendRequired bool
 )
+
+// errPayerUnknown is returned when a paid leg cannot name who pays for a
+// reason other than a missing consent (spend.ErrNoConsent).
+var errPayerUnknown = errors.New("the harness cannot confirm who pays right now")
 
 // initSpendSigner arms the signer on platform. The app id comes from the
 // runtime (PRIVASYS_APP_ID, the same value stamped at OID 3.6) and the
@@ -47,12 +53,13 @@ func initSpendSigner(onPlatform bool) {
 	if !onPlatform {
 		return
 	}
+	spendRequired = true
 	appID := os.Getenv("PRIVASYS_APP_ID")
 	if appID == "" {
 		appID = os.Getenv("HARNESS_APP_ID")
 	}
 	if appID == "" {
-		log.Printf("[spend] no app id in the environment: legs go out without a spend token")
+		log.Printf("[spend] no app id in the environment: paid legs are refused")
 		return
 	}
 	// Reaching the identity provider is a plain HTTPS egress, never the
@@ -69,28 +76,63 @@ func initSpendSigner(onPlatform bool) {
 }
 
 // decorateSpend attaches the spend token + proof for sub to an outbound
-// attested request. Best effort: a user who has not consented, or an
-// identity provider that is unreachable, leaves the request unnamed and
-// the callee decides (refuse, or bill the harness).
-func decorateSpend(req *http.Request, sub string) {
-	if spendSigner == nil || sub == "" {
-		return
+// attested request. An error means the request names nobody: a paid leg must
+// not be sent then, a free one may. The error is spend.ErrNoConsent when the
+// user has not allowed this harness to spend, errPayerUnknown otherwise.
+func decorateSpend(req *http.Request, sub string) error {
+	if sub == "" {
+		return nil // the harness's own call (the boot smoke): it pays as itself
+	}
+	if spendSigner == nil {
+		if spendRequired {
+			return errPayerUnknown
+		}
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
 	defer cancel()
 	err := spendSigner.Decorate(ctx, req, sub)
 	if err == nil {
-		return
+		spendNoConsent.Delete(sub)
+		return nil
 	}
 	if errors.Is(err, spend.ErrNoConsent) {
 		last, ok := spendNoConsent.Load(sub)
 		spendNoConsent.Store(sub, time.Now())
 		if !ok || time.Since(last.(time.Time)) > 10*time.Minute {
-			log.Printf("[spend] user %.8s… has not allowed the harness to spend their credits; leg to %s goes out unnamed", sub, req.URL.Host)
+			log.Printf("[spend] user %.8s… has not allowed the harness to spend their credits; paid legs are refused", sub)
 		}
-		return
+		return spend.ErrNoConsent
 	}
-	log.Printf("[spend] token for %.8s… unavailable (%v); leg to %s goes out unnamed", sub, err, req.URL.Host)
+	log.Printf("[spend] token for %.8s… unavailable: %v", sub, err)
+	return errPayerUnknown
+}
+
+// refuseUnpaidModelLeg answers a model call that cannot name its payer, in
+// the shape dsh shows the person. Nothing of the turn has left the harness.
+func refuseUnpaidModelLeg(w http.ResponseWriter, r *http.Request, sub string, err error) {
+	status, body := http.StatusServiceUnavailable, payerUnknownBody()
+	if errors.Is(err, spend.ErrNoConsent) {
+		status, body = http.StatusPaymentRequired, spendConsentBody()
+		if modelPaymentRefused != nil {
+			// As for a 402 from the model: an agent's unattended run must
+			// not go on asking (routines.go).
+			modelPaymentRefused(sub, strings.TrimSpace(r.Header.Get(sessionHeader)))
+		}
+	}
+	log.Printf("[egress-proxy] model leg: not sent, %v", err)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// unpaidToolMessage is what the model is told, and can relay, when a priced
+// tool was not called because nobody could be named to pay for it.
+func unpaidToolMessage(err error) string {
+	if errors.Is(err, spend.ErrNoConsent) {
+		return "This assistant is not yet allowed to spend the user's Privasys credits, so the paid tool was not called. " + allowSpendingHint
+	}
+	return "The harness cannot confirm who pays right now, so the paid tool was not called. Try again in a moment."
 }
 
 // spendConsentMissing reports whether the last leg for this subject went out

@@ -51,14 +51,15 @@ func driveAIAuthorization(host, sub string) string {
 	return "AppGrant " + tok
 }
 
-// actForUser sets what tells `host` which user this call is for.
-func actForUser(req *http.Request, host, sub string) {
+// actForUser sets what tells `host` which user this call is for. An error
+// means the call cannot name a payer, so a priced one must not be sent.
+func actForUser(req *http.Request, host, sub string) error {
 	if sub == "" {
-		return
+		return nil
 	}
 	if auth := driveAIAuthorization(host, sub); auth != "" {
 		req.Header.Set("Authorization", auth)
-		return
+		return nil
 	}
 	// A connector the holder approved: name the capability, and the connector
 	// takes the holder from its grant (connectors sdk caller.GrantHeader).
@@ -68,7 +69,7 @@ func actForUser(req *http.Request, host, sub string) {
 	// TRANSITIONAL: the user's identifier, for Drive without a files.ai grant
 	// and for connectors that predate the grant header. Goes once both are out.
 	req.Header.Set("X-Privasys-On-Behalf-Of", sub)
-	decorateSpend(req, sub)
+	return decorateSpend(req, sub)
 }
 
 // connectorGrantID is the id of the holder's approved grant at the app behind

@@ -278,7 +278,7 @@ func fetchAIScope(r *http.Request, client *http.Client, driveHost, sub string) (
 	}
 	// The holder's files.ai grant when they approved one, else the older
 	// on-behalf-of headers (aigrant.go).
-	actForUser(req, driveHost, sub)
+	_ = actForUser(req, driveHost, sub) // Drive asks for the payer itself where a call is paid
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, false, err

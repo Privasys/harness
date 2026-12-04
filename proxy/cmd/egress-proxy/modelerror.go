@@ -67,15 +67,24 @@ func refusedModelLegBody(err error) []byte {
 		"The attested model (Confidential AI) was refused by the harness's peer gate: "+err.Error())
 }
 
-// spendConsentBody words a callee's 402 for a holder who has not allowed this
-// harness to spend their credits. The generic wording sends them to open an
-// account they already have (2026-09-13, 09-14); what fixes it is a sign-in,
-// because the wallet ceremony is the one screen that asks.
+// allowSpendingHint is where a person allows this harness to spend their
+// credits: a sign-in, because the wallet ceremony is the one screen that asks.
+const allowSpendingHint = "Sign out of the assistant and sign in again: your wallet will ask you to allow it, with a monthly cap."
+
+// spendConsentBody answers a holder who has not allowed this harness to spend
+// their credits. The generic wording sends them to open an account they
+// already have (2026-09-13, 09-14).
 func spendConsentBody() []byte {
 	return modelErrorBody("spend_consent_required",
-		"This assistant is not yet allowed to spend your Privasys credits, so the attested model "+
-			"(Confidential AI) refused the call (HTTP 402). Sign out of the assistant and sign in again: "+
-			"your wallet will ask you to allow it, with a monthly cap.")
+		"This assistant is not yet allowed to spend your Privasys credits, so your message was not sent to the model. "+
+			allowSpendingHint)
+}
+
+// payerUnknownBody answers a turn that was not sent because the identity
+// provider could not say who pays.
+func payerUnknownBody() []byte {
+	return modelErrorBody("payer_unknown",
+		"Your message was not sent to the model: the assistant cannot confirm who pays right now. Try again in a moment.")
 }
 
 // normaliseModelError returns the body to serve for an upstream error

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -241,6 +242,20 @@ func mcpShim(w http.ResponseWriter, r *http.Request, client *http.Client, toolNa
 				return
 			}
 			result, status, _, err = callTool(r, client, host, p.Name, args, priceHeaderValue(credits), sub)
+			var unpaid unpaidToolError
+			if errors.As(err, &unpaid) {
+				msg, _ := json.Marshal(map[string]any{
+					"error":   "payment not allowed",
+					"tool":    toolName + "/" + p.Name,
+					"price":   priceHeaderValue(credits),
+					"message": unpaidToolMessage(unpaid.error),
+				})
+				rpcResult(w, req.ID, map[string]any{
+					"content": []map[string]any{{"type": "text", "text": string(msg)}},
+					"isError": true,
+				})
+				return
+			}
 			if err != nil {
 				rpcError(w, req.ID, -32000, fmt.Sprintf("tool call: %v", err))
 				return
@@ -319,7 +334,7 @@ func fetchCatalogue(r *http.Request, client *http.Client, host, sub string) ([]u
 	// The catalogue fetch is the one assistant request tool apps serve
 	// without an acting user (it runs on mcp-client's startup timer), but
 	// naming the subject when one is bound is harmless and consistent.
-	actForUser(req, host, sub)
+	_ = actForUser(req, host, sub) // listing tools is free
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -340,6 +355,10 @@ func fetchCatalogue(r *http.Request, client *http.Client, host, sub string) ([]u
 	}
 	return payload.Tools, nil
 }
+
+// unpaidToolError is a priced call that was not sent: nobody could be named
+// to pay for it.
+type unpaidToolError struct{ error }
 
 // callTool performs one tool invocation. approved, when set, is the
 // byte-exact fee consent (`N credits`) the runtime hosting the tool expects;
@@ -374,7 +393,9 @@ func callToolWith(r *http.Request, client *http.Client, host, fn string, args js
 	// one; otherwise (and at every other tool app) the user's identifier
 	// and the spend token whose proof the tool's runtime verifies to name
 	// the payer (aigrant.go).
-	actForUser(req, host, sub)
+	if err := actForUser(req, host, sub); err != nil && approved != "" {
+		return nil, 0, "", unpaidToolError{err} // priced: never on the harness's account
+	}
 	// The consent header is set by THIS layer from the user's policy, never
 	// copied from what dsh or the model sent: the model could otherwise
 	// approve a fee on the user's behalf simply by asking.
