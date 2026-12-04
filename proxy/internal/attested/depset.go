@@ -3,6 +3,7 @@ package attested
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -27,9 +28,14 @@ import (
 // advertising a tool on an unpinned host is refused, which also bounds what
 // a compromised control plane can redirect us to.
 //
-// Off platform (no PRIVASYS_MANAGER_URL / container token) the set is empty
-// and Enabled() is false, leaving the legacy per-host digest pins in charge —
-// the pre-6.1 behaviour, so dev and tests are unaffected.
+// On the platform nothing is dialled until the runtime has answered with the
+// set, and without a declared entry only a peer with a grant of its own is
+// accepted: no set, an empty set and a runtime that has none refuse the rest.
+// An environment set in part counts as the platform, so a missing variable
+// refuses too.
+//
+// Off the platform (none of the manager's variables) there is no set to read
+// and only the per-host digest pins apply: local development and tests.
 type DepSet struct {
 	mu      sync.RWMutex
 	set     rc.DependencySet
@@ -41,10 +47,34 @@ type DepSet struct {
 	token      string
 	client     *http.Client
 
-	// OnChange fires after the declared set CHANGES (fold moved). The
-	// transport hooks it to evict pooled verified connections, so a peer
-	// admitted under the old set is re-verified on its next dial.
+	// OnChange fires after the first load and whenever the declared set
+	// CHANGES (fold moved). The transport hooks it to evict pooled verified
+	// connections, so a peer is verified against the new set on its next
+	// dial. Set it before Start.
 	OnChange func()
+}
+
+// ErrStarting is the refusal of every attested dial until the runtime has
+// answered with the declared set.
+var ErrStarting = errors.New("the service is starting: the list of services it may call has not loaded yet, try again in a few seconds")
+
+// onPlatform reports whether the enclave manager set any of its variables.
+func (d *DepSet) onPlatform() bool {
+	return d.managerURL != "" || d.container != "" || d.token != ""
+}
+
+// Ready is nil when attested peers may be dialled: off the platform, or once
+// the runtime's declared set has loaded.
+func (d *DepSet) Ready() error {
+	if !d.onPlatform() {
+		return nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if !d.loaded {
+		return ErrStarting
+	}
+	return nil
 }
 
 // NewDepSet builds the runtime dependency-set client from the container's
@@ -69,8 +99,8 @@ func NewDepSet() *DepSet {
 	}
 }
 
-// Enabled reports whether a dependency set was successfully loaded and is
-// non-empty. When false, callers keep their existing pinning behaviour.
+// Enabled reports whether a non-empty dependency set is loaded, for display.
+// It decides nothing: Ready and VerifyPeer do.
 func (d *DepSet) Enabled() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -150,8 +180,11 @@ func (d *DepSet) Fold() string {
 // often; it is a loopback request. A failure leaves the previous set in
 // place (a transient manager blip must not silently unpin our tools).
 func (d *DepSet) Refresh() error {
+	if !d.onPlatform() {
+		return nil // nothing to read
+	}
 	if d.managerURL == "" || d.container == "" || d.token == "" {
-		return nil // off platform: stay disabled, no error
+		return errors.New("dependency set: the platform's variables (manager URL, container name, container token) are only set in part")
 	}
 	url := fmt.Sprintf("%s/api/v1/containers/%s/dependencies", d.managerURL, d.container)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -167,11 +200,6 @@ func (d *DepSet) Refresh() error {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return fmt.Errorf("dependency set: read: %w", err)
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		// Older runtime without the read API: stay disabled rather than
-		// failing closed on every tool call.
-		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("dependency set: manager returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
@@ -205,7 +233,12 @@ func (d *DepSet) Refresh() error {
 	// sign-off re-mints our certificate and swaps what this enclave will
 	// talk to, so the container log should say so — with the fold that ends
 	// up in each response's reproducibility block.
-	if prevLoaded && prevFold != nextFold {
+	if !prevLoaded {
+		log.Printf("[egress-proxy deps] runtime dependency set loaded: %d entries (fold=%s)", len(next.Entries), orNone(nextFold))
+		if d.OnChange != nil {
+			d.OnChange()
+		}
+	} else if prevFold != nextFold {
 		log.Printf("[egress-proxy deps] declared dependency set CHANGED: %d entries, fold %s -> %s",
 			len(next.Entries), orNone(prevFold), orNone(nextFold))
 		if d.OnChange != nil {
@@ -222,27 +255,57 @@ func orNone(s string) string {
 	return s
 }
 
-// Start loads the set once and refreshes it on an interval, so an
+// While nothing is loaded every attested call is refused, so the load is
+// retried at once; an empty set is read again soon, as a runtime that has just
+// restarted may not have been given the app's set yet.
+const (
+	firstLoadRetry = time.Second
+	emptySetRetry  = 5 * time.Second
+	failureLogGap  = 30 * time.Second
+)
+
+// Start loads the set and refreshes it on an interval, so an
 // operator-approved change (a re-mint on the running container) takes effect
 // without a restart — the same latency the serving certificate has.
 func (d *DepSet) Start(interval time.Duration) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
-	if err := d.Refresh(); err != nil {
-		log.Printf("[egress-proxy deps] initial dependency-set load failed (tool pins fall back to catalogue digests): %v", err)
-	} else if d.Enabled() {
-		log.Printf("[egress-proxy deps] runtime dependency set loaded: %d entries (fold=%s)", len(d.Set().Entries), d.Fold())
+	if !d.onPlatform() {
+		return
 	}
+	var logged time.Time
+	refresh := func() {
+		err := d.Refresh()
+		if err == nil {
+			return
+		}
+		if d.Ready() == nil {
+			log.Printf("[egress-proxy deps] dependency-set refresh failed (keeping the previous set): %v", err)
+		} else if time.Since(logged) >= failureLogGap {
+			logged = time.Now()
+			log.Printf("[egress-proxy deps] dependency set not loaded, every attested call is refused until it is: %v", err)
+		}
+	}
+	refresh()
 	go func() {
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for range t.C {
-			if err := d.Refresh(); err != nil {
-				log.Printf("[egress-proxy deps] dependency-set refresh failed (keeping the previous set): %v", err)
-			}
+		for {
+			time.Sleep(d.nextRefresh(interval))
+			refresh()
 		}
 	}()
+}
+
+// nextRefresh is the wait before the set is read again.
+func (d *DepSet) nextRefresh(interval time.Duration) time.Duration {
+	switch {
+	case d.Ready() != nil:
+		return min(interval, firstLoadRetry)
+	case !d.Enabled():
+		return min(interval, emptySetRetry)
+	default:
+		return interval
+	}
 }
 
 // VerifyPeer enforces the declared set against an attested peer.
@@ -260,11 +323,14 @@ func (d *DepSet) Start(interval time.Duration) {
 // point of the sign-off flow: a tool the catalogue starts advertising, on a
 // host nobody approved, cannot receive tool data.
 //
-// Returns nil when no set is loaded (off platform / older runtime), leaving
-// the legacy digest pinning in charge.
+// Before the first load every peer is refused, and with an empty set every
+// peer without a grant. Off the platform it accepts: there is no set.
 func (d *DepSet) VerifyPeer(peer rc.CertInfo, tee rc.TeeType, grantPinned bool) error {
-	if !d.Enabled() {
+	if !d.onPlatform() {
 		return nil
+	}
+	if err := d.Ready(); err != nil {
+		return err
 	}
 	appID := rc.AppIDFromCert(peer)
 	set := d.Set()

@@ -6,6 +6,7 @@ package attested
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -77,13 +78,13 @@ type RATLSTransport struct {
 	// admitted it fails closed. Hosts without an entry are not pinned.
 	ExpectedDigests map[string]string
 
-	// Deps is the runtime-declared attested dependency set (OID 6.1). When
-	// it is enabled, EVERY tool dial must match a declared entry — measured
-	// identity + required OIDs — so what this enclave advertises on its own
-	// leaf is exactly what it will talk to. The per-host digest pin above
-	// still applies on top (a grant admits a specific build), giving one
-	// verifier with two pin sources. Nil / disabled keeps the pre-6.1
-	// behaviour: digest pins only.
+	// Deps is the runtime-declared attested dependency set (OID 6.1). On the
+	// platform EVERY dial must match a declared entry — measured identity +
+	// required OIDs — so what this enclave advertises on its own leaf is
+	// exactly what it will talk to, and nothing is dialled until the set has
+	// loaded. The per-host digest pin above still applies on top (a grant
+	// admits a specific build), giving one verifier with two pin sources.
+	// Nil is for local development only: with a platform identity it refuses.
 	Deps *DepSet
 
 	// id is THIS enclave's attested identity, presented when a tool enclave
@@ -100,9 +101,14 @@ type RATLSTransport struct {
 	id *rc.EgressIdentity
 
 	// pool multiplexes requests over verified connections (built lazily;
-	// dialVerified is the only way a connection enters it).
-	pool     *http.Transport
-	poolOnce sync.Once
+	// dialVerified is the only way a connection enters it). An eviction
+	// replaces it: a connection in use at that moment goes back to the old
+	// pool, which closes it, and never serves a later request.
+	poolMu    sync.Mutex
+	pool      *http.Transport
+	evictOnce sync.Once
+	// dial replaces dialVerified in tests.
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	// peers records, per lowercase host, the app id (OID 3.6) of the
 	// attested workload that last answered there. It is what a verified
@@ -139,9 +145,45 @@ func (t *RATLSTransport) PeerAppID(host string) string {
 // DepSet's OnChange hook: a dependency-set change must re-verify peers on
 // the next dial rather than ride an existing channel.
 func (t *RATLSTransport) CloseIdleConnections() {
-	if t.pool != nil {
-		t.pool.CloseIdleConnections()
+	t.poolMu.Lock()
+	old := t.pool
+	t.pool = nil
+	t.poolMu.Unlock()
+	if old != nil {
+		old.CloseIdleConnections()
 	}
+}
+
+// verifiedPool is the pool new requests use.
+func (t *RATLSTransport) verifiedPool() *http.Transport {
+	// Retire verified connections inside the callee's verdict window (see
+	// verdictWindow). The transport lives as long as the process.
+	t.evictOnce.Do(func() {
+		go func() {
+			for range time.Tick(verdictWindow / 2) {
+				t.CloseIdleConnections()
+			}
+		}()
+	})
+	t.poolMu.Lock()
+	defer t.poolMu.Unlock()
+	if t.pool == nil {
+		dial := t.dial
+		if dial == nil {
+			dial = t.dialVerified
+		}
+		t.pool = &http.Transport{
+			DialTLSContext: dial,
+			// HTTP/1.1 keep-alive over the verified channel. h2 is never
+			// negotiated: the RA-TLS dial advertises the splice marker +
+			// http/1.1 only (see rc.Connect).
+			ForceAttemptHTTP2:   false,
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     90 * time.Second,
+		}
+	}
+	return t.pool
 }
 
 // NewRATLSTransport returns a RoundTripper with sane defaults.
@@ -163,27 +205,15 @@ func (t *RATLSTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return p.RoundTrip(req)
 	}
-	t.poolOnce.Do(func() {
-		t.pool = &http.Transport{
-			DialTLSContext: t.dialVerified,
-			// HTTP/1.1 keep-alive over the verified channel. h2 is never
-			// negotiated: the RA-TLS dial advertises the splice marker +
-			// http/1.1 only (see rc.Connect).
-			ForceAttemptHTTP2:   false,
-			MaxIdleConns:        16,
-			MaxIdleConnsPerHost: 4,
-			IdleConnTimeout:     90 * time.Second,
-		}
-		// Retire verified connections inside the callee's verdict window
-		// (see verdictWindow). The transport lives as long as the process.
-		go func() {
-			for range time.Tick(verdictWindow / 2) {
-				t.pool.CloseIdleConnections()
-			}
-		}()
-	})
-	return roundTripStaleVerdict(t.pool, t.pool.CloseIdleConnections, req)
+	return roundTripStaleVerdict(poolFunc(func(r *http.Request) (*http.Response, error) {
+		return t.verifiedPool().RoundTrip(r)
+	}), t.CloseIdleConnections, req)
 }
+
+// poolFunc sends each try over the pool of that moment.
+type poolFunc func(*http.Request) (*http.Response, error)
+
+func (f poolFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // roundTripStaleVerdict sends the request and, when the callee's runtime
 // answers that it holds no current verdict for the connection, evicts the
@@ -270,6 +300,11 @@ func (t *RATLSTransport) dialVerified(_ context.Context, _ string, addr string) 
 		port = 443
 	}
 
+	// No peer is reached before there is a set to check it against.
+	if err := t.ready(); err != nil {
+		return nil, fmt.Errorf("ratls: %s not called: %w", host, err)
+	}
+
 	// Fresh nonce per connection: the peer must bind its quote to THIS
 	// handshake (challenge-response report data), so a replayed cert or
 	// intercepted session cannot pass verification.
@@ -339,6 +374,17 @@ func (t *RATLSTransport) dialVerified(_ context.Context, _ string, addr string) 
 	// know which app answers there (PeerAppID).
 	t.recordPeer(host, rc.AppIDFromCert(info))
 	return cli.NetConn(), nil
+}
+
+// ready is nil when this transport may dial a peer (DepSet.Ready).
+func (t *RATLSTransport) ready() error {
+	if t.Deps != nil {
+		return t.Deps.Ready()
+	}
+	if t.id != nil {
+		return errors.New("this transport has no declared dependency set")
+	}
+	return nil
 }
 
 // orUnset renders an empty digest readably in refusal messages.

@@ -244,18 +244,18 @@ func main() {
 	initSpendSigner(cfg.onPlatform)
 
 	// The declared dependency set is the proxy's routing authority: refresh
-	// it from the enclave manager for the life of the process. Off platform
-	// (no PRIVASYS_MANAGER_URL) it stays disabled and only the legacy
-	// per-host pins would apply — the WS1 proxy sets none, so every attested
-	// dial then relies on quote verification alone (dev only).
+	// it from the enclave manager for the life of the process. On the
+	// platform no attested peer is called before it has loaded, and only the
+	// declared ones after. Off the platform there is none and every attested
+	// dial relies on quote verification alone (local development only).
 	deps := attested.NewDepSet()
-	deps.Start(time.Minute)
 
 	transport := attested.NewRATLSTransport()
 	transport.Deps = deps
 	// A dependency-set change evicts pooled verified connections: the next
 	// dial re-runs the gate against the new set.
 	deps.OnChange = transport.CloseIdleConnections
+	deps.Start(time.Minute)
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Minute}
 
 	mux := http.NewServeMux()
