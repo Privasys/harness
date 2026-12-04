@@ -270,3 +270,8 @@ export function askFolderAgain(): void {
       set({ busy: false, folderAsk: d?.nonce ? 'sent' : d?.status === 'already_granted' ? 'granted' : 'failed' })
     }, () => { set({ busy: false, folderAsk: 'failed' }) })
 }
+
+// The strip above the message box (chat/PrivasysLockedFiles.tsx) is in another
+// package and reads this one store, so the page keeps one socket.
+Object.assign(globalThis, { __PRIVASYS_STORAGE__: { subscribe, snapshot, unlock: askFolderAgain } })
+globalThis.dispatchEvent?.(new Event('privasys-storage-ready'))

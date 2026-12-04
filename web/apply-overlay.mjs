@@ -1214,6 +1214,7 @@ edit('packages/llm/llm-deepseek/src/wire-types.ts', [
 for (const rel of [
   'PrivasysReproducibility.tsx', 'PrivasysReproducibility.module.css',
   'PrivasysSampling.tsx', 'PrivasysSampling.module.css', 'privasys-fetch.ts',
+  'PrivasysLockedFiles.tsx', 'PrivasysLockedFiles.module.css',
 ]) {
   put(`packages/client/ui-chat/src/client/chat/${rel}`, `overlay/chat/${rel}`)
 }
@@ -1234,7 +1235,8 @@ edit('packages/client/ui-chat/src/client/apply.ts', [
     `import { ApprovalCommand } from './chat/ApprovalCommand.tsx'\n`,
     `import { ApprovalCommand } from './chat/ApprovalCommand.tsx'\n` +
       `import { PrivasysReproducibilityAction, replayTurn, type PrivasysReproInjected } from './chat/PrivasysReproducibility.tsx'\n` +
-      `import { PrivasysSamplingChip } from './chat/PrivasysSampling.tsx'\n`,
+      `import { PrivasysSamplingChip } from './chat/PrivasysSampling.tsx'\n` +
+      `import { PrivasysLockedFiles } from './chat/PrivasysLockedFiles.tsx'\n`,
   ],
   [
     'ui-chat: privasys registrations',
@@ -1256,7 +1258,13 @@ edit('packages/client/ui-chat/src/client/apply.ts', [
       `  ctx.slots.inject('conversation.input.right', () =>\n` +
       `    ctx.slots.register({\n` +
       `      name: 'conversation.input.right', id: 'privasys-sampling', order: 10, locale: NS,\n` +
-      `    }, PrivasysSamplingChip))\n`,
+      `    }, PrivasysSamplingChip))\n` +
+      `\n` +
+      `  // Privasys: the working files are locked, said where the person types.\n` +
+      `  ctx.slots.inject('conversation.input.dock', () =>\n` +
+      `    ctx.slots.register({\n` +
+      `      name: 'conversation.input.dock', id: 'privasys-locked-files', order: 30, locale: NS,\n` +
+      `    }, PrivasysLockedFiles))\n`,
   ],
 ])
 edit('packages/client/ui-chat/src/client/locale.ts', [

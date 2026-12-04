@@ -1,0 +1,35 @@
+/* The locked-files strip: the dock surface of dsh's own to-do strip
+   (ui-conversation TodoPanel.module.css), with one line and one action. */
+
+.root {
+  box-sizing: border-box;
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 auto;
+  padding: 10px 12px;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance) - 4 * var(--dsh-composer-dock-inset));
+  max-width: calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-specific-menu);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  box-shadow: var(--dsw-elevation-panel);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.text {
+  display: flex;
+  flex: 1 1 220px;
+  flex-direction: column;
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.text strong {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
