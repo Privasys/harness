@@ -808,7 +808,7 @@ func serveIngress(cfg config, deps *attested.DepSet, store *policy.Store, stamp 
 		rp.ServeHTTP(w, r)
 	})
 	log.Printf("[ingress] listening on %s -> %s", listen, upstream)
-	if err := http.ListenAndServe(listen, mux); err != nil {
+	if err := http.ListenAndServe(listen, ingressGuard(mux, isOwnAddress)); err != nil {
 		log.Fatalf("[ingress] listen: %v", err)
 	}
 }
