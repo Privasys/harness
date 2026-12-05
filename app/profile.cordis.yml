@@ -95,12 +95,16 @@
 # developer-workflow text that is false and off-brand in the deployed product
 # (our persona + runtime context orient the agent). A patch replaces the whole
 # config, so the other keys are restated (same !!js sources as upstream).
+# printUrl is off: the line dsh prints at start-up carries its per-process
+# launch token, and nobody here opens that link (people come in through the
+# attested ingress). The proxy still blanks tokens in the log in case it
+# comes back.
 - id: web-runtime
   name: "@deepseek-ai/dsh-web-app"
   inject: [webStartup]
   config:
     openBrowser: !!js ctx.webStartup.openBrowser
-    printUrl: true
+    printUrl: false
     surfaceContext: false
     trustedHosts: !!js ctx.webStartup.trustedHosts
 

@@ -146,6 +146,7 @@ async function start() {
     const existing = await ensureFrame().getSession().catch(() => null);
     if (!existing || !existing.token) {
         showLanding();
+        countLandingVisit();
         return;
     }
     await run();
@@ -258,6 +259,37 @@ const LANDING_STEPS = [
 // landing.css): the overlay points this at the module, which exports
 // renderLanding({ signIn, el }) and returns the page element.
 const BRAND_LANDING = /* privasys-brand-landing */ null;
+
+// One visit to the signed-out front page of ai.privasys.org, counted by
+// Privasys's own Plausible at stats.privasys.org (named on the privacy page).
+// Sent from start() only, before any sign-in, and once per page load: the
+// chat is also "/", so a path list would count signed-in visits too, and the
+// landing shown again after a cancelled sign-in is the same visit. Another
+// host (a brand's own deployment, a test one) sends nothing. The page is
+// sent by name, never the browser's path; the referrer as its origin only;
+// utm_source/medium/campaign and nothing else from the query. Whoever asks
+// not to be followed (Global Privacy Control, Do Not Track) sends nothing.
+const COUNT_HOST = 'ai.privasys.org';
+function countLandingVisit() {
+    if (location.hostname !== COUNT_HOST) return;
+    if (/** @type {any} */ (navigator).globalPrivacyControl === true || navigator.doNotTrack === '1') return;
+    const q = new URLSearchParams(location.search);
+    const c = new URLSearchParams();
+    for (const k of ['utm_source', 'utm_medium', 'utm_campaign']) {
+        const v = q.get(k);
+        if (v) c.set(k, v.slice(0, 80));
+    }
+    let r = '';
+    try {
+        if (document.referrer && new URL(document.referrer).host !== location.host) r = new URL(document.referrer).origin;
+    } catch { /* none */ }
+    const query = c.toString();
+    fetch('https://stats.privasys.org/event', {
+        method: 'POST', keepalive: true, credentials: 'omit', referrerPolicy: 'no-referrer',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ n: 'pageview', d: COUNT_HOST, u: 'https://' + COUNT_HOST + '/' + (query ? '?' + query : ''), r })
+    }).catch(() => {});
+}
 
 // The home page's stylesheet (the shared header and footer styles, or the
 // brand's own) is attached only while the home page shows: it carries
