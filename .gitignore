@@ -1,1 +1,3 @@
 ra-tls-clients/
+# Binaries are built from source, never committed.
+*.exe
