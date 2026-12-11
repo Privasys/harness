@@ -86,8 +86,8 @@ const MODEL_ROW = [
   '        thinking: enabled',
   '        reasoningEffort: low',
   '        models:',
-  '          - id: qwen36-35b-a3b-fp8',
-  '            name: Qwen3.6 35B (Privasys attested)',
+  '          - id: qwen4-35b-a3b-fp8',
+  '            name: Qwen4 35B (Privasys attested)',
   '            contextWindow: 131072',
   '            maxTokens: 8192',
 ]
@@ -95,7 +95,7 @@ for (const b of kept) {
   if (b.id === 'agent-default-model') {
     const i = b.lines.findIndex(l => /^\s+model: /.test(l))
     if (i < 0) throw new Error('agent-default-model row has no model line')
-    b.lines[i] = b.lines[i].replace(/model: .*/, 'model: qwen36-35b-a3b-fp8')
+    b.lines[i] = b.lines[i].replace(/model: .*/, 'model: qwen4-35b-a3b-fp8')
     const row = b.lines.findIndex(l => /^    - id: /.test(l))
     b.lines.splice(row, 0,
       '    # Privasys: the default is OUR attested model, not DeepSeek\x27s cloud one, so',

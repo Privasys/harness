@@ -1,22 +1,22 @@
 # Privasys Harness composition overlay (measured; part of the app identity).
 # Applied over the stock dsh `web` (or `headless`) profile.
 
-# Model leg -> the attested egress proxy's /model route (CAI qwen36 on m4).
+# Model leg -> the attested egress proxy's /model route (CAI on Imperial).
 - id: llm-deepseek
   name: "@deepseek-ai/dsh-llm-deepseek-api-key"
   config:
     thinking: enabled
     reasoningEffort: low
     models:
-      - id: qwen36-35b-a3b-fp8
-        name: Qwen3.6 35B (Privasys attested)
+      - id: qwen4-35b-a3b-fp8
+        name: Qwen4 35B (Privasys attested)
         contextWindow: 131072
         maxTokens: 8192
 - id: agent-default-model
   name: "@deepseek-ai/dsh-agent-default-model"
   config:
     provider: deepseek-official
-    model: qwen36-35b-a3b-fp8
+    model: qwen4-35b-a3b-fp8
 
 # Bind the container interface: the enclave ingress proxies to it. dsh's
 # webserver schema accepts only 127.0.0.1 or 0.0.0.0, and the CLI --host

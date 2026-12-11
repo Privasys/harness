@@ -98,7 +98,7 @@
       name: '@deepseek-ai/dsh-agent-default-model'
       config:
         provider: deepseek-official
-        model: qwen36-35b-a3b-fp8
+        model: qwen4-35b-a3b-fp8
 
 
     - id: jobs
@@ -554,7 +554,7 @@
         thinking: enabled
         reasoningEffort: low
         models:
-          - id: qwen36-35b-a3b-fp8
-            name: Qwen3.6 35B (Privasys attested)
+          - id: qwen4-35b-a3b-fp8
+            name: Qwen4 35B (Privasys attested)
             contextWindow: 131072
             maxTokens: 8192
