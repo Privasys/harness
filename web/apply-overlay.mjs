@@ -590,7 +590,8 @@ edit('packages/ptc-runtime/ptc-runtime-node/src/json-wire.ts', [
 // Upstreamable as a container-hosted-dsh fix (D8): unprivileged containers are
 // a normal place to run an agent, and the PID namespace is not part of the
 // sandbox's stated contract.
-edit('packages/sandbox/sandbox-local/src/profiles.ts', [
+// 0.3.0-alpha.1 moved the profile into @deepseek-ai/dsh-util-bwrap.
+edit('packages/util/bwrap/src/index.ts', [
   [
     'bwrap: user namespace, no pid namespace, no procfs mount',
     `  const args = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent']`,
@@ -665,8 +666,8 @@ edit('packages/client/ui-trajectory/src/client/TrajectoryTable.tsx', [
   ],
   [
     'DetailTab union attestation',
-    `  | 'timing'\n  | 'diff'\ntype RecordState`,
-    `  | 'timing'\n  | 'diff'\n  | 'attestation'\ntype RecordState`,
+    `  | 'timing'\n  | 'update'\ntype RecordState`,
+    `  | 'timing'\n  | 'update'\n  | 'attestation'\ntype RecordState`,
   ],
   [
     'detailTabs tool branch attestation',
@@ -2037,13 +2038,13 @@ edit('packages/mcp/mcp-client/src/tools.ts', [
     'session in _meta',
     // rc.2 wrapped the call in a try (error redaction), 0.2.3-alpha.1 hoisted
     // the result; anchored on the call and its first argument only.
-    `          result = await client.callTool(\n` +
-      `            { name: tool.name, arguments: args },\n`,
-    `          // Privasys: the calling session rides the request's _meta so the egress\n` +
-      `          // proxy can apply the workspace's Drive-knowledge setting. Never part of\n` +
-      `          // the arguments, so the model's view and the replay digest are untouched.\n` +
-      `          result = await client.callTool(\n` +
-      `            { name: tool.name, arguments: args, ...(execution.agent === undefined ? {} : { _meta: { privasysSession: execution.agent.session.id } }) },\n`,
+    `        result = await client.callTool(\n` +
+      `          { name: tool.name, arguments: args },\n`,
+    `        // Privasys: the calling session rides the request's _meta so the egress\n` +
+      `        // proxy can apply the workspace's Drive-knowledge setting. Never part of\n` +
+      `        // the arguments, so the model's view and the replay digest are untouched.\n` +
+      `        result = await client.callTool(\n` +
+      `          { name: tool.name, arguments: args, ...(execution.agent === undefined ? {} : { _meta: { privasysSession: execution.agent.session.id } }) },\n`,
   ],
 ])
 put('packages/client/ui-workspace/src/client/rows/PrivasysDriveKnowledge.tsx', 'overlay/workspace/PrivasysDriveKnowledge.tsx')
@@ -2196,15 +2197,31 @@ edit('packages/client/ui-user-questions/src/client/QuestionComposer.tsx', [
       `  }\n` +
       `  return (\n`,
   ],
+  // 0.3.0-alpha.1 moved the inline field into InlineAnswerRow: the secret
+  // flag is handed to the row, which hands it to its field.
+  [
+    'ui-user-questions: secret into the inline row',
+    `                  ? <InlineAnswerRow custom={draft.custom} selectedCount={draft.selected.length}\n`,
+    `                  ? <InlineAnswerRow custom={draft.custom} selectedCount={draft.selected.length} secret={question.secret === true}\n`,
+  ],
+  [
+    'ui-user-questions: inline row takes secret',
+    `function InlineAnswerRow({ custom, selectedCount, multiSelect, locked, onChange, onKeyDown, t }: {\n` +
+      `  readonly custom: string\n`,
+    `function InlineAnswerRow({ custom, selectedCount, multiSelect, locked, onChange, onKeyDown, t, secret }: {\n` +
+      `  readonly custom: string\n` +
+      `  /** Privasys: a masked field for a secret answer. */\n` +
+      `  readonly secret?: boolean\n`,
+  ],
   [
     'ui-user-questions: secret on the inline field',
-    `                      <AnswerField\n` +
-      `                        variant="inline"\n` +
-      `                        value={draft.custom}\n`,
-    `                      <AnswerField\n` +
-      `                        variant="inline"\n` +
-      `                        secret={question.secret === true}\n` +
-      `                        value={draft.custom}\n`,
+    `      <AnswerField\n` +
+      `        variant="inline"\n` +
+      `        value={custom}\n`,
+    `      <AnswerField\n` +
+      `        variant="inline"\n` +
+      `        secret={secret === true}\n` +
+      `        value={custom}\n`,
   ],
   [
     'ui-user-questions: secret on the block field',
@@ -2507,8 +2524,8 @@ edit('packages/client/ui-settings-general/src/client/index.ts', [
   // shell store is made.
   [
     'settings: privasys imports',
-    `import { GeneralSection } from './GeneralSection.tsx'\n`,
-    `import { GeneralSection } from './GeneralSection.tsx'\n` +
+    `import { GeneralSection, type GeneralSectionInjected } from './GeneralSection.tsx'\n`,
+    `import { GeneralSection, type GeneralSectionInjected } from './GeneralSection.tsx'\n` +
       `import { PrivasysLauncher } from './PrivasysLauncher.tsx'\n` +
       `import { PrivasysStorageSection } from './PrivasysStorageSection.tsx'\n` +
       `import { bindPrivasysSettings } from './privasys-settings-shell.ts'\n`,
@@ -2583,8 +2600,8 @@ edit('packages/interaction/commands/src/builtin.ts', [
 edit('packages/client/ui-commands/src/client/presentation.ts', [
   [
     'commands: connectors icon import',
-    `  PermissionIconFullAccessRegular,\n} from '@deepseek-ai/dsh-client-ui-primitives'\n`,
-    `  PermissionIconFullAccessRegular, IconLinkOutlineRegular,\n} from '@deepseek-ai/dsh-client-ui-primitives'\n`,
+    `  PermissionIconFullAccessRegular,\n} from '@deepseek-ai/dsh-client-ui-primitives/client'\n`,
+    `  PermissionIconFullAccessRegular, IconLinkOutlineRegular,\n} from '@deepseek-ai/dsh-client-ui-primitives/client'\n`,
   ],
   [
     'commands: connectors row order',
@@ -2672,7 +2689,7 @@ edit('packages/client/ui-workspace/src/client/WorkspacePicker.tsx', [
   [
     'picker: new agent imports',
     `const ADD_WORKSPACE = '::add-workspace'`,
-    `import { IconAgentPresetOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'\n` +
+    `import { IconAgentPresetOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'\n` +
       `import { requestNewAgent } from './PrivasysNewAgent.ts'\n` +
       `\n` +
       `const ADD_WORKSPACE = '::add-workspace'\n` +
@@ -2693,9 +2710,9 @@ edit('packages/client/ui-workspace/src/client/WorkspacePicker.tsx', [
   ],
   [
     'picker: new agent selection',
-    `  const handleSelect = (id: string): void => {\n` +
+    `  const handleSelect = useCallback((id: string): void => {\n` +
       `    if (id === ADD_WORKSPACE) {`,
-    `  const handleSelect = (id: string): void => {\n` +
+    `  const handleSelect = useCallback((id: string): void => {\n` +
       `    if (id === NEW_AGENT) {\n` +
       `      // The browser owns navigation: it closes this menu and starts the session.\n` +
       `      requestNewAgent()\n` +

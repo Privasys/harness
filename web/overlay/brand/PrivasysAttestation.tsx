@@ -21,7 +21,7 @@
  * AuthFrame mints attestation-server-audience tokens like chat does).
  */
 import { useState } from 'react'
-import { Button, Modal, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Modal, StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SidebarFooterActionOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import {
   AttestationResultView,

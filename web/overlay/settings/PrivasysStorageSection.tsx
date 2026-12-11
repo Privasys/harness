@@ -12,7 +12,7 @@
  * a preference is unset.
  */
 import { useEffect, useSyncExternalStore } from 'react'
-import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { askFolderAgain, refresh, request, snapshot, subscribe, summarise, workingFiles } from './privasys-storage.ts'
 import css from './PrivasysSettings.module.css'
 

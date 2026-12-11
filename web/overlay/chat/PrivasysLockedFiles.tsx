@@ -9,8 +9,8 @@
  * this package cannot import it, and a second copy would open a second socket.
  */
 import { useSyncExternalStore } from 'react'
-import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import css from './PrivasysLockedFiles.module.css'
 

@@ -160,7 +160,20 @@ FROM node:24-bookworm AS dsh-builder
 # installer are off in their presets. Left out of the bundle: cli-account and
 # upstream-skills, which only DeepSeek's optional vendor connectors use. The
 # working_directory tool is gone upstream; sessions move only through the Host.
-ARG DSH_PIN=4b399c39a6d1479cd84ca591b4d7c88e24d38a96
+#
+# dsh-v0.3.0-alpha.1 (2026-12-11), 2631 commits on, through alpha.3 and
+# alpha.4. Same Node and pnpm. Client packages export their browser half from
+# a /client subpath and the bare package root is now an empty Host stub, so
+# every overlay import moves to /client. Tools are composed by registries
+# (tool-registry-native/-ptc) instead of executors, the agent loop takes no
+# declarative `agents` config, and the bwrap profile moved to
+# @deepseek-ai/dsh-util-bwrap. Seven anchors moved. Off in the deployment
+# patch and asserted: the browser device directory (device-hub,
+# ui-device-info) and the DeepSeek chat import. Reviewed and left as they
+# are: the experimental SSH execution environment, messaging bots, read-aloud
+# and voice plugins (in no bundle composed here), session-log uploads and
+# their new request headers (the uploader stays out of the bundle).
+ARG DSH_PIN=741a7ae1a55f760398cf93ae3fd9dbd97cb07e90
 RUN corepack enable \
  && git clone https://github.com/deepseek-ai/deepseek-harness /dsh \
  && git -C /dsh checkout "${DSH_PIN}"

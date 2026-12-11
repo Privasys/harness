@@ -133,10 +133,17 @@ done
 # lives; remote sign-in is a second way in beside the attested ingress; the
 # recommendation rows offer plugins nothing can install; session_send_message
 # (off upstream) lets an agent write into the holder's other sessions.
+# dsh 0.3.0-alpha.1: the device directory records each signed-in browser for a
+# device list nothing here shows; the DeepSeek chat import takes conversations
+# from a DeepSeek account or export.
 for row in desktop-product-telemetry product-analytics session-telemetry-otel otel harness-dev-context \
            tool-plugin-market tool-plugin-manager preset-cordis entry-customization \
-           cordis-host-runner cordis-inspect-providers cordis-client-runner ui-cordis \
-           mcp-manager ui-account-notifications \n           tool-cordis mcp-account ui-connector-account remote-connection tool-session-control \n           action-cards client-ui-action-cards creation-recommendations client-ui-creation-recommendations \n           plugin-recommendations client-ui-plugin-recommendations; do
+           cordis-host-runner cordis-client-runner ui-cordis \
+           mcp-manager ui-account-notifications \
+           tool-cordis mcp-account ui-connector-account remote-connection tool-session-control \
+           action-cards client-ui-action-cards creation-recommendations client-ui-creation-recommendations \
+           plugin-recommendations client-ui-plugin-recommendations \
+           device-hub ui-device-info deepseek-chat-import; do
 	# Print each enabled declaration whole, so a failure says what composed.
 	enabled=$(awk -v row="$row" '
 		function indent(s) { match(s, /^ */); return RLENGTH }
@@ -163,6 +170,18 @@ grep -q 'websocketCompression: none' "$DEPLOY_DUMP" \
 # face bills a DeepSeek account over an egress this deployment does not have.
 grep -q "dsh-llm-deepseek-api-key" "$DEPLOY_DUMP" || fail "the deployment mounts no api-key model adapter"
 grep -q "baseURL: http://127.0.0.1:9411/model/v1" "$DEPLOY_DUMP" || fail "the model route is not pinned to the egress proxy"
+
+# The sandbox profile: inside the enclave container bwrap may unshare the user
+# namespace but not the pid namespace or mount a procfs (overlay 2e1). The
+# overlay fails the build when its anchor moves; this catches the other way it
+# could be lost, upstream building bwrap arguments in a second place.
+DSH_TREE="${DSH_TREE:-/dsh}"
+unshared=$(grep -rlF -e "'--unshare-pid'" "$DSH_TREE/packages" "$DSH_TREE/vendor" \
+	--include='*.ts' --include='*.js' --include='*.mjs' 2>/dev/null \
+	| grep -v -e '/tests/' -e '\.spec\.' -e '\.e2e\.' -e '/node_modules/' || true)
+[ -z "$unshared" ] || { echo "$unshared" >&2; fail "a bwrap profile still unshares the pid namespace"; }
+grep -qF -e "'--unshare-user'" "$DSH_TREE/packages/util/bwrap/src/index.ts" \
+	|| fail "the bwrap profile does not unshare the user namespace"
 
 # The allow-list bundle itself must be where the profiles point.
 test -e /dsh-home/profiles/node_modules/@privasys/harness-bundle/cordis.patch.yml \

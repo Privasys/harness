@@ -14,7 +14,7 @@
 import { useState, useSyncExternalStore } from 'react'
 import {
   IconFolderOpenOutlineRegular, IconSettingsOutlineMedium, IconUserOutlineRegular, StateDot,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { FootRow } from './PrivasysFootRow.tsx'
 import { PrivasysUserPanel } from './PrivasysUserPanel.tsx'

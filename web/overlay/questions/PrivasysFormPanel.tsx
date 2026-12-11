@@ -15,7 +15,7 @@
  */
 import { useMemo, useState, type KeyboardEvent } from 'react'
 import clsx from 'clsx'
-import { Button, IconCheckOutlineRegular, IconCloseOutlineRegular, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconCheckOutlineRegular, IconCloseOutlineRegular, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PendingQuestion, QuestionComposerProps } from './contract/slots.ts'
 import { parseRecommendedLabel } from './QuestionComposer.tsx'
 import css from './QuestionComposer.module.css'

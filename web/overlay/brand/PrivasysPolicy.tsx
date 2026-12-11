@@ -20,7 +20,7 @@
  * than by a per-user certificate.
  */
 import { useEffect, useState } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 
 const MODE_PROSE: Record<string, string> = {
   none: 'No network access at all. Local tools only.',

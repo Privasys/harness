@@ -6,7 +6,7 @@
  * under it. It confirms, the Host deletes, and the removal event drops the row.
  */
 import { useEffect, useState } from 'react'
-import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceBrowserProps } from '../contract/slots.ts'
 import { onSessionDeleteRequest } from './PrivasysSessionDelete.ts'

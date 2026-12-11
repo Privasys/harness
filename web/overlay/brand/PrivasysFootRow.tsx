@@ -7,7 +7,7 @@
  * control uses, with the label as a dsh Tooltip.
  */
 import type { ReactNode } from 'react'
-import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import css from './PrivasysFoot.module.css'
 
 /** Shield glyph on dsh's 16-grid, drawn at the icon set's ~1.3px weight. */

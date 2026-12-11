@@ -13,8 +13,8 @@ import { useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import {
   Button, GuideArtworkFiles, IconAgentPresetOutlineRegular, IconRefreshOutlineRegular, Tooltip,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SidebarRightTabDefinition } from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import { agentAt, refresh, setPaused, snapshot, subscribe, type AgentItem } from './privasys-agents.ts'
 import css from './PrivasysAgent.module.css'

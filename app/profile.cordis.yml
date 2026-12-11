@@ -145,6 +145,21 @@
 # through the attested ingress is the only sign-in, so it is off.
 - id: remote-connection
   disabled: true
+# dsh 0.3.0-alpha.1 keeps a directory of each signed-in browser (device type
+# and the details its User-Agent gives away) for Remote Connection's device
+# list, which is off above. Recording people's devices serves nothing here, so
+# the directory and the browser half that reads those details are off; dsh's
+# own token sign-in uses the directory only when it is mounted.
+- id: device-hub
+  disabled: true
+- id: ui-device-info
+  disabled: true
+# dsh 0.3.0-alpha.1 imports conversations from a signed-in DeepSeek account
+# (chat.deepseek.com) or a DeepSeek export file, from a row in Settings. This
+# deployment has no DeepSeek account and no reason to take DeepSeek chats in:
+# off, row and dialog with it.
+- id: deepseek-chat-import
+  disabled: true
 # Personalised recommendations: a card under an answer offering a new
 # personalised page or an official plugin, from rows that add guidance to the
 # model's context. Plugins cannot be installed into this composition and the
@@ -203,10 +218,9 @@
 
 # The Cordis runners and inspectors: in-process code runners (a node:vm the
 # upstream README calls no security boundary) and their client half. Nothing
-# here uses them; only Creator mode's inspect tool did.
+# here uses them; only Creator mode's inspect tool did. (dsh 0.3.0-alpha.1
+# removed the inspect providers row upstream.)
 - id: cordis-host-runner
-  disabled: true
-- id: cordis-inspect-providers
   disabled: true
 - id: cordis-client-runner
   disabled: true

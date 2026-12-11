@@ -15,9 +15,9 @@
  */
 import { useEffect, useState } from 'react'
 import clsx from 'clsx'
-import { IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 // Type-only: the conversation-owned composer slot declarations.
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import css from './PermissionSelect.module.css'
