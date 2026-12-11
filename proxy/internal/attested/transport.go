@@ -50,13 +50,16 @@ const staleVerdictMarker = "without current evidence on this connection"
 // that gate, AND attests the tool enclave before any data is sent — the
 // enclave-to-enclave transport the platform's governance model expects.
 //
-// Per CONNECTION: dial with a fresh ClientHello challenge, verify the
+// Per CONNECTION: dial with a fresh ClientHello challenge, check that the
 // peer's quote binds it (challenge-response report data) plus the
-// dependency gate and digest pins, then hand the verified *tls.Conn to a
-// pooled http.Transport. Requests multiplexed over that connection inherit
+// dependency gate and digest pins, then hand the *tls.Conn to a pooled
+// http.Transport. The quote's signature and TCB are NOT yet checked with an
+// attestation server: no server is configured here, so the measurements it
+// carries are taken as presented. That moves to the standard RA-TLS client,
+// which always asks Privasys's attestation server. Requests multiplexed over that connection inherit
 // its handshake-bound attestation — the same verify-once-per-channel
 // argument the sealed relay's pooled gateway legs use. Pooling matters:
-// the old per-request shape re-ran the full handshake, quote verification,
+// the old per-request shape re-ran the full handshake, the evidence checks,
 // AND a manager-minted client certificate on every tool call, which
 // dominated tool latency. On a declared-dependency change the DepSet's
 // OnChange hook evicts idle connections, so a revoked build cannot keep
@@ -284,10 +287,11 @@ func (e *evictOnClose) Close() error {
 	return err
 }
 
-// dialVerified performs one attested RA-TLS dial: fresh challenge, quote
-// verification bound to THIS handshake, the declared-dependency gate, and
-// the per-host workload digest pin — all BEFORE the connection is handed to
-// the pool. A connection that returns from here is a verified channel; the
+// dialVerified performs one attested RA-TLS dial: fresh challenge, evidence
+// bound to THIS handshake (report data, measurements, OIDs), the
+// declared-dependency gate, and the per-host workload digest pin — all BEFORE
+// the connection is handed to the pool. No attestation server is asked, so
+// the quote's signature is not authenticated yet (see RATLSTransport). The
 // pool multiplexes requests over it until it idles out or the dependency
 // set changes (OnChange evicts idles).
 func (t *RATLSTransport) dialVerified(_ context.Context, _ string, addr string) (net.Conn, error) {
@@ -329,7 +333,10 @@ func (t *RATLSTransport) dialVerified(_ context.Context, _ string, addr string) 
 		return nil, fmt.Errorf("ratls: connect %s: %w", host, err)
 	}
 
-	// Verify the enclave BEFORE the connection can carry any tool data.
+	// Check the enclave's evidence BEFORE the connection can carry any tool
+	// data. The TEE type here is the evidence's own; the dependency gate below
+	// refuses a declared peer whose evidence is not the type it was declared
+	// with.
 	tee := teeOf(cli.Evidence())
 	policy := &rc.VerificationPolicy{TEE: tee}
 	info, verr := cli.VerifyCertificate(policy)

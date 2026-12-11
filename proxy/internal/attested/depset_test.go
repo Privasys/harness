@@ -310,3 +310,43 @@ func TestWaitDeclared(t *testing.T) {
 	}
 	(&DepSet{}).WaitDeclared(context.Background(), time.Minute) // off the platform: at once
 }
+
+// The TEE type a peer is checked as is the one its dependency declares: a
+// declared TDX app presenting SGX evidence is refused before its measurements
+// are looked at.
+func TestThePeerDoesNotChooseItsTEE(t *testing.T) {
+	d, m := platformDeps(t)
+	h := strings.Repeat("ab", 48)
+	m.set(200, `{"dependencies":{"entries":[{"app_id":"`+declaredApp+`","measurements":[{"tdx":{"mrtd":"`+h+`","rtmr1":"`+h+`","rtmr2":"`+h+`"}}],"required_oids":[]}]}}`)
+	if err := d.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	err := d.VerifyPeer(peerOf(t, declaredApp), rc.TeeTypeSGX, false)
+	if err == nil || !strings.Contains(err.Error(), "is declared as tdx") {
+		t.Fatalf("SGX evidence for a TDX dependency: %v", err)
+	}
+}
+
+func TestDeclaredTEE(t *testing.T) {
+	h := strings.Repeat("ab", 48)
+	tdx := rc.DepMeasurement{TDX: &rc.DepTdxMeasurement{MRTD: h, RTMR1: h, RTMR2: h}}
+	sgx := rc.DepMeasurement{SGX: strings.Repeat("cd", 32)}
+	both := rc.DepMeasurement{SGX: sgx.SGX, TDX: tdx.TDX}
+	for name, tc := range map[string]struct {
+		ms   []rc.DepMeasurement
+		want rc.TeeType
+		ok   bool
+	}{
+		"tdx":     {[]rc.DepMeasurement{tdx, tdx}, rc.TeeTypeTDX, true},
+		"sgx":     {[]rc.DepMeasurement{sgx}, rc.TeeTypeSGX, true},
+		"mixed":   {[]rc.DepMeasurement{tdx, sgx}, 0, false},
+		"both":    {[]rc.DepMeasurement{both}, 0, false},
+		"neither": {[]rc.DepMeasurement{{}}, 0, false},
+		"none":    {nil, 0, false},
+	} {
+		got, err := declaredTEE(rc.DependencyEntry{AppID: declaredApp, Measurements: tc.ms})
+		if (err == nil) != tc.ok || (tc.ok && got != tc.want) {
+			t.Errorf("%s: got %v, %v", name, got, err)
+		}
+	}
+}

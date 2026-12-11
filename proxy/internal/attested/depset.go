@@ -353,13 +353,48 @@ func (d *DepSet) VerifyPeer(peer rc.CertInfo, tee rc.TeeType, grantPinned bool) 
 	set := d.Set()
 	for _, e := range set.Entries {
 		if e.AppID == appID && appID != "" {
-			return rc.MatchDependency(peer, tee, e)
+			// The TEE type is the one the dependency declares, never the one
+			// the peer's evidence names: a peer cannot choose which kind of
+			// measurement it is checked against.
+			want, err := declaredTEE(e)
+			if err != nil {
+				return fmt.Errorf("dependency %s: %w (fail closed)", appID, err)
+			}
+			if tee != want {
+				return fmt.Errorf("peer app-id %s presented %s evidence but is declared as %s (fail closed)", appID, tee, want)
+			}
+			return rc.MatchDependency(peer, want, e)
 		}
 	}
 	if grantPinned {
 		return nil // user tool: the grant's expected digest is its pin
 	}
 	return fmt.Errorf("peer app-id %s is not a declared dependency of this enclave and carries no tool grant (fail closed)", orUnknownAppID(appID))
+}
+
+// declaredTEE is the TEE type a dependency entry pins: every measurement in
+// its any-of set must be of the same kind.
+func declaredTEE(e rc.DependencyEntry) (rc.TeeType, error) {
+	var tee rc.TeeType
+	for i, m := range e.Measurements {
+		var t rc.TeeType
+		switch {
+		case m.TDX != nil && m.SGX == "":
+			t = rc.TeeTypeTDX
+		case m.TDX == nil && m.SGX != "":
+			t = rc.TeeTypeSGX
+		default:
+			return tee, fmt.Errorf("measurement %d declares neither or both of SGX and TDX", i)
+		}
+		if i > 0 && t != tee {
+			return tee, errors.New("measurements mix SGX and TDX")
+		}
+		tee = t
+	}
+	if len(e.Measurements) == 0 {
+		return tee, errors.New("no measurements declared")
+	}
+	return tee, nil
 }
 
 func orUnknownAppID(s string) string {
