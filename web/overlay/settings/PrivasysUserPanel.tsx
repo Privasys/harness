@@ -21,7 +21,7 @@ import { createPortal } from 'react-dom'
 import clsx from 'clsx'
 import {
   Button, IconCloseOutlineRegular, IconDeliverDocMedium, IconPersonalizationOutlineMedium, IconShieldOutlineMedium, IconUserOutlineMedium, useModalLayer,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { PRIVASYS_LEGAL } from './privasys-legal.ts'
 import { save, snapshot, subscribe } from './privasys-profile.ts'
 import root from './SettingsRoot.module.css'
@@ -206,9 +206,13 @@ export function PrivasysUserPanel({ name, onClose }: { name: string; onClose: ()
   return createPortal((
     <div className={root.overlay} role="presentation">
       <div className={root.mask} aria-hidden="true" onClick={onClose} />
+      {/* The Settings panel's own structure: title, nav, header and options
+          are the panel's direct children, each placed in its grid area
+          (title header / nav options). A wrapper around any of them lands in
+          the first free cell, the narrow title column. */}
       <div ref={panel} tabIndex={-1} className={root.panel} role="dialog" aria-modal="true" aria-labelledby={titleId}>
+        <div className={root.navTitle} id={titleId} tabIndex={-1}>{name}</div>
         <nav className={root.nav}>
-          <div className={root.navTitle} id={titleId} tabIndex={-1}>{name}</div>
           <div className={root.navList}>
             {PAGES.map(page => (
               <button
@@ -225,21 +229,19 @@ export function PrivasysUserPanel({ name, onClose }: { name: string; onClose: ()
             ))}
           </div>
         </nav>
-        <div className={root.content}>
-          <div className={root.header}>
-            <div className={root.actions} />
-            <button type="button" className={root.close} onClick={onClose}>
-              <IconCloseOutlineRegular size={14} />
-              <span className={root.hiddenLabel}>Close</span>
-            </button>
-          </div>
-          <div className={clsx(root.options, (active === 'privacy' || active === 'terms') && css.optionsFill)}>
-            {active === 'name' && <NamePage />}
-            {active === 'instructions' && <InstructionsPage />}
-            {active === 'privacy' && <LegalPage href={PRIVASYS_LEGAL.privacy} title="Privacy policy" />}
-            {active === 'terms' && <LegalPage href={PRIVASYS_LEGAL.terms} title="Terms of service" />}
-            {active === 'sign-out' && <SignOutPage name={name} />}
-          </div>
+        <div className={root.header}>
+          <div className={root.actions} />
+          <button type="button" className={root.close} onClick={onClose}>
+            <IconCloseOutlineRegular size={14} />
+            <span className={root.hiddenLabel}>Close</span>
+          </button>
+        </div>
+        <div className={clsx(root.options, (active === 'privacy' || active === 'terms') && css.optionsFill)}>
+          {active === 'name' && <NamePage />}
+          {active === 'instructions' && <InstructionsPage />}
+          {active === 'privacy' && <LegalPage href={PRIVASYS_LEGAL.privacy} title="Privacy policy" />}
+          {active === 'terms' && <LegalPage href={PRIVASYS_LEGAL.terms} title="Terms of service" />}
+          {active === 'sign-out' && <SignOutPage name={name} />}
         </div>
       </div>
     </div>
