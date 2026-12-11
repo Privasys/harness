@@ -102,6 +102,13 @@ for (const [k, v] of Object.entries(BRAND_LEGAL)) {
   if (!/^https:\/\/[^\s"'<>]+$/.test(String(v))) throw new Error(`overlay: brands/${BRAND}/brand.json legal.${k} is not an https URL`)
 }
 
+// mustExist guards a file the overlay REPLACES whole: put() would otherwise
+// write an orphan beside an upstream file that moved, and the build would keep
+// upstream's version (0.3.0-alpha.1 moved ui-primitives into src/client/).
+function mustExist(rel) {
+  if (!existsSync(join(dsh, rel))) throw new Error(`overlay: ${rel} is not at the pin, so the file it replaces moved. Rebase the overlay.`)
+}
+
 // brandPut copies the brand's own file when it has one, else the default.
 function brandPut(rel, from, brandFile) {
   const own = join(brandDir, brandFile)
@@ -119,7 +126,9 @@ function brandText(rel) {
 }
 
 // --- 1. new / replaced files ------------------------------------------------
+mustExist('apps/web/src/main.ts')
 put('apps/web/src/main.ts', 'overlay/apps-web/main.ts')
+mustExist('apps/web/index.html')
 put('apps/web/index.html', 'overlay/apps-web/index.html')
 // Shell assets served as static public files by vite (public/ -> dist/).
 put('apps/web/public/privasys/privasys-shell.js', 'privasys-shell.js')
@@ -176,8 +185,11 @@ if (existsSync(join(brandDir, 'landing.js'))) {
 // index.ts IS overridden: it keeps upstream's brand registrations and adds the
 // two Privasys sidebar-foot rows (Attestation "Verified" + User/Sign out) into
 // the sidebar.footer.action list slot, next to Settings.
-brandPut('packages/client/ui-primitives/src/FishLogo.tsx', 'overlay/brand/FishLogo.tsx', 'FishLogo.tsx')
-brandPut('packages/client/ui-primitives/src/BrandWordmark.tsx', 'overlay/brand/BrandWordmark.tsx', 'BrandWordmark.tsx')
+mustExist('packages/client/ui-primitives/src/client/FishLogo.tsx')
+brandPut('packages/client/ui-primitives/src/client/FishLogo.tsx', 'overlay/brand/FishLogo.tsx', 'FishLogo.tsx')
+mustExist('packages/client/ui-primitives/src/client/BrandWordmark.tsx')
+brandPut('packages/client/ui-primitives/src/client/BrandWordmark.tsx', 'overlay/brand/BrandWordmark.tsx', 'BrandWordmark.tsx')
+mustExist('packages/client/ui-brand-official/src/client/index.ts')
 put('packages/client/ui-brand-official/src/client/index.ts', 'overlay/brand/index.ts')
 put('packages/client/ui-brand-official/src/client/PrivasysRows.tsx', 'overlay/brand/PrivasysRows.tsx')
 write('packages/client/ui-settings-general/src/client/privasys-legal.ts',
@@ -189,7 +201,9 @@ write('packages/client/ui-settings-general/src/client/privasys-legal.ts',
 // modules of its own, so the ambient module declaration rides along.
 put('packages/client/ui-brand-official/src/client/PrivasysFootRow.tsx', 'overlay/brand/PrivasysFootRow.tsx')
 put('packages/client/ui-brand-official/src/client/PrivasysFoot.module.css', 'overlay/brand/PrivasysFoot.module.css')
+mustExist('packages/client/ui-brand-official/src/css-modules.d.ts')
 put('packages/client/ui-brand-official/src/css-modules.d.ts', 'overlay/brand/css-modules.d.ts')
+mustExist('apps/web/public/favicon.svg')
 brandPut('apps/web/public/favicon.svg', 'vendor/privasys-logo.mini.svg', 'favicon.svg')
 
 // --- 2a. gateway mux server: accept binary frames ---------------------------
