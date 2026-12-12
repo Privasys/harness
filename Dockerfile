@@ -173,7 +173,13 @@ FROM node:24-bookworm AS dsh-builder
 # are: the experimental SSH execution environment, messaging bots, read-aloud
 # and voice plugins (in no bundle composed here), session-log uploads and
 # their new request headers (the uploader stays out of the bundle).
-ARG DSH_PIN=741a7ae1a55f760398cf93ae3fd9dbd97cb07e90
+#
+# dsh-v0.3.0-rc.1 (2026-12-12), 21 commits on. No anchor moved and dsh-base's
+# rows are unchanged, so the bundle regenerates byte for byte. Upstream
+# removed the experimental rewind plugin (never composed here); the rest is
+# computer-use and app-cast work (not composed) and session panel and
+# subagent row UI. No new third-party dependencies.
+ARG DSH_PIN=bb6cdc38265d7e445b9ae6e18ff025cc918a9b87
 RUN corepack enable \
  && git clone https://github.com/deepseek-ai/deepseek-harness /dsh \
  && git -C /dsh checkout "${DSH_PIN}"
