@@ -53,6 +53,13 @@ function edit(rel, transforms) {
     if (!src.includes(find)) {
       throw new Error(`overlay anchor MISSING in ${rel}: "${label}". Upstream changed — rebase the patch.`)
     }
+    // An anchor must name ONE place: replace() patches the first match only,
+    // so a second copy upstream adds would silently take the edit away from
+    // the place it was meant for (the reproducibility fold went to a refusal
+    // branch from dsh 0.2.2-rc.4 on, and no reply carried its seed).
+    if (src.indexOf(find) !== src.lastIndexOf(find)) {
+      throw new Error(`overlay anchor AMBIGUOUS in ${rel}: "${label}" matches more than once. Widen it.`)
+    }
     src = src.replace(find, replace)
   }
   writeFileSync(path, src)
@@ -727,9 +734,10 @@ edit('packages/client/ui-trajectory/src/client/locales.ts', [
     `  'tab.timing': '计时',\n  'tab.attestation': '远程证明',`,
   ],
   [
+    // German also says 'Timing'; the next line names the English table.
     'en tab.attestation',
-    `  'tab.timing': 'Timing',`,
-    `  'tab.timing': 'Timing',\n  'tab.attestation': 'Attestation',`,
+    `  'tab.timing': 'Timing',\n  'tab.update': 'Update',`,
+    `  'tab.timing': 'Timing',\n  'tab.attestation': 'Attestation',\n  'tab.update': 'Update',`,
   ],
 ])
 
@@ -1189,9 +1197,12 @@ edit('packages/llm/llm-deepseek/src/translate.ts', [
       `      continue`,
   ],
   [
+    // The refusal branch above yields usage too; this anchor is the
+    // completed reply's, after the tool-argument check.
     'repro: fold into usage at message_stop',
-    `      yield { type: 'usage', usage }`,
-    `      yield {\n` +
+    `          if (content.type === 'tool-call') checkToolArguments(content)\n        }\n      }\n      yield { type: 'usage', usage }`,
+    `          if (content.type === 'tool-call') checkToolArguments(content)\n        }\n      }\n` +
+      `      yield {\n` +
       `        type: 'usage',\n` +
       `        usage: (pendingReproducibility === undefined\n` +
       `          ? usage\n` +
