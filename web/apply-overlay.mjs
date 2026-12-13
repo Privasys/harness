@@ -1230,9 +1230,15 @@ for (const rel of [
   'PrivasysReproducibility.tsx', 'PrivasysReproducibility.module.css',
   'PrivasysSampling.tsx', 'PrivasysSampling.module.css', 'privasys-fetch.ts',
   'PrivasysLockedFiles.tsx', 'PrivasysLockedFiles.module.css',
+  'PrivasysRunning.module.css',
 ]) {
   put(`packages/client/ui-chat/src/client/chat/${rel}`, `overlay/chat/${rel}`)
 }
+// The running status draws DeepSeek's whale tail (an APNG mask with a static
+// SVG fallback). Replace the component at its source with the Privasys mark;
+// the export name stays, so RunningStatus is untouched.
+mustExist('packages/client/ui-chat/src/client/chat/RunningWhaleTail.tsx')
+put('packages/client/ui-chat/src/client/chat/RunningWhaleTail.tsx', 'overlay/chat/RunningWhaleTail.tsx')
 edit('packages/client/ui-chat/src/client/apply.ts', [
   [
     // cordis hands a plugin only the services it declares: the replay reads

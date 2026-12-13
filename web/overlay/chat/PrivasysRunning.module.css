@@ -1,0 +1,27 @@
+/* Running status mark (RunningWhaleTail.tsx overlay): the two panes of the
+   Privasys mark pulse in turn while the model works. */
+
+.mark {
+  display: block;
+}
+
+.paneA,
+.paneB {
+  opacity: 0.85;
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .paneA,
+  .paneB {
+    animation: privasys-running-pane 1.4s ease-in-out infinite;
+  }
+
+  .paneB {
+    animation-delay: -0.7s;
+  }
+}
+
+@keyframes privasys-running-pane {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
