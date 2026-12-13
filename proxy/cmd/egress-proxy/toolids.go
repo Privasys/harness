@@ -21,13 +21,23 @@ import (
 // moves) and across the calls of one step (the ordinal). Later deltas of
 // a call repeat its id and are mapped the same way. Returns ok=false when
 // the chunk needs no change or cannot be decoded, so it is served as is.
+//
+// On the Messages stream a call's id appears once, in the content_block_start
+// frame of its tool_use block; the input deltas that follow carry no id. On
+// the Chat Completions stream it is on the call's tool_calls deltas.
 func (b *reproScanBody) rewriteToolCallIDs(payload string) ([]byte, bool) {
 	var frame map[string]any
 	if err := json.Unmarshal([]byte(payload), &frame); err != nil {
 		return nil, false
 	}
-	choices, _ := frame["choices"].([]any)
 	changed := false
+	if block, ok := frame["content_block"].(map[string]any); ok && frame["type"] == "content_block_start" && block["type"] == "tool_use" {
+		if id, _ := block["id"].(string); id != "" {
+			block["id"] = b.stableToolID(id)
+			changed = true
+		}
+	}
+	choices, _ := frame["choices"].([]any)
 	for _, c := range choices {
 		choice, _ := c.(map[string]any)
 		delta, _ := choice["delta"].(map[string]any)
@@ -38,21 +48,7 @@ func (b *reproScanBody) rewriteToolCallIDs(payload string) ([]byte, bool) {
 			if id == "" {
 				continue
 			}
-			if b.toolIDs == nil {
-				b.toolIDs = map[string]string{}
-			}
-			newID, seen := b.toolIDs[id]
-			if !seen {
-				seed := int64(0)
-				if b.call.Pins != nil && b.call.Pins.Seed != nil {
-					seed = *b.call.Pins.Seed
-				}
-				sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", b.call.PromptDigest, seed, b.toolSeq)))
-				newID = "call_" + hex.EncodeToString(sum[:])[:24]
-				b.toolIDs[id] = newID
-				b.toolSeq++
-			}
-			call["id"] = newID
+			call["id"] = b.stableToolID(id)
 			changed = true
 		}
 	}
@@ -64,4 +60,24 @@ func (b *reproScanBody) rewriteToolCallIDs(payload string) ([]byte, bool) {
 		return nil, false
 	}
 	return append(append([]byte("data: "), out...), '\n'), true
+}
+
+// stableToolID maps one upstream tool-call id to its deterministic id, the
+// same for every repeat of that id within the stream.
+func (b *reproScanBody) stableToolID(id string) string {
+	if b.toolIDs == nil {
+		b.toolIDs = map[string]string{}
+	}
+	if newID, seen := b.toolIDs[id]; seen {
+		return newID
+	}
+	seed := int64(0)
+	if b.call.Pins != nil && b.call.Pins.Seed != nil {
+		seed = *b.call.Pins.Seed
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", b.call.PromptDigest, seed, b.toolSeq)))
+	newID := "call_" + hex.EncodeToString(sum[:])[:24]
+	b.toolIDs[id] = newID
+	b.toolSeq++
+	return newID
 }

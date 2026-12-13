@@ -199,7 +199,7 @@ func (b *reproScanBody) scan(line []byte) []byte {
 			}
 		}
 	}
-	if b.call != nil && !b.call.Pins.empty() && strings.Contains(payload, `"tool_calls"`) {
+	if b.call != nil && !b.call.Pins.empty() && (strings.Contains(payload, `"tool_calls"`) || strings.Contains(payload, `"tool_use"`)) {
 		if rewritten, ok := b.rewriteToolCallIDs(payload); ok {
 			return rewritten
 		}
