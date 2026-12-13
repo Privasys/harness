@@ -502,7 +502,7 @@ func newRequestID() string {
 // is. Errors are confined to the request: a body the proxy cannot parse is
 // forwarded untouched, never refused.
 func prepareModelCall(r *http.Request, book *samplingBook, sub string) *http.Request {
-	if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+	if r.Method != http.MethodPost || !isModelCallPath(r.URL.Path) {
 		return r
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxModelBodyBytes+1))
@@ -594,6 +594,15 @@ func prepareModelCall(r *http.Request, book *samplingBook, sub string) *http.Req
 	return r.WithContext(context.WithValue(r.Context(), modelCallKey{}, call))
 }
 
+// isModelCallPath names the routes whose body is a model request. dsh speaks
+// the Messages API (the only model route the egress gate admits); the Chat
+// Completions shape is kept so a pin is never silently dropped if a worker
+// uses it again. Pins once matched only the latter, and from the move to
+// Messages until this check every pinned call ran unpinned.
+func isModelCallPath(path string) bool {
+	return strings.HasSuffix(path, "/v1/messages") || strings.HasSuffix(path, "/chat/completions")
+}
+
 // requestShape counts the messages and tools of a wire request.
 func requestShape(body map[string]any) (messages, tools int) {
 	if m, ok := body["messages"].([]any); ok {
@@ -607,12 +616,13 @@ func requestShape(body map[string]any) (messages, tools int) {
 
 // promptDigest is the SHA-256 of the canonical JSON of everything that
 // conditions the model except the sampling fields: model, messages, tools
-// and the thinking configuration. Go marshals map keys sorted, so two
+// and the thinking configuration, and the Messages API's top-level system
+// prompt. Go marshals map keys sorted, so two
 // requests with the same content fold to the same digest whatever field
 // order dsh emitted.
 func promptDigest(body map[string]any) string {
 	sub := map[string]any{}
-	for _, k := range []string{"model", "messages", "tools", "tool_choice", "thinking", "reasoning_effort", "response_format"} {
+	for _, k := range []string{"model", "system", "messages", "tools", "tool_choice", "thinking", "reasoning_effort", "response_format"} {
 		if v, ok := body[k]; ok {
 			sub[k] = v
 		}
@@ -656,6 +666,35 @@ func setMessageText(m map[string]any, text string) {
 	m["content"] = text
 }
 
+// timeContextBlock finds the time context in a user message whose content is
+// a list of blocks. dsh's Messages serializer merges adjacent user messages,
+// so its time reading arrives as the LAST text block, wrapped in
+// <system-reminder>.
+// Returns the block's index and its text from the reading on (the same span
+// timeContextSpan gives for a string), or -1.
+func timeContextBlock(m map[string]any) (int, string) {
+	c, ok := m["content"].([]any)
+	if !ok || len(c) == 0 {
+		return -1, ""
+	}
+	i := len(c) - 1
+	part, ok := c[i].(map[string]any)
+	if !ok || part["type"] != "text" {
+		return -1, ""
+	}
+	text, _ := part["text"].(string)
+	at := timeContextSpan(text)
+	if at < 0 {
+		return -1, ""
+	}
+	return i, text[at:]
+}
+
+// timeContextWrapped is the block text dsh would send for one reading.
+func timeContextWrapped(reading string) string {
+	return "<system-reminder>\n" + strings.TrimSuffix(reading, "\n</system-reminder>") + "\n</system-reminder>"
+}
+
 // timeContextSpan locates the time-context text inside one user message:
 // either the whole message (dsh appends it as its own user message) or a
 // trailing segment after a blank line (a serializer that merged adjacent
@@ -682,6 +721,9 @@ func trailingTimeContext(body map[string]any) string {
 		if m["role"] != "user" {
 			return ""
 		}
+		if i, reading := timeContextBlock(m); i >= 0 {
+			return reading
+		}
 		text, ok := messageText(m)
 		if !ok {
 			return ""
@@ -700,6 +742,14 @@ func trailingTimeContext(body map[string]any) string {
 // and removed when the recorded step had none.
 func normaliseTimeContext(body map[string]any, want string) {
 	msgs, _ := body["messages"].([]any)
+	if n := len(msgs); n > 0 {
+		if m, ok := msgs[n-1].(map[string]any); ok && m["role"] == "user" {
+			if _, blocks := m["content"].([]any); blocks {
+				normaliseTimeContextBlocks(body, msgs, n-1, want)
+				return
+			}
+		}
+	}
 	last := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m, ok := msgs[i].(map[string]any)
@@ -728,6 +778,39 @@ func normaliseTimeContext(body map[string]any, want string) {
 		}
 	case last < 0 && want != "":
 		body["messages"] = append(msgs, map[string]any{"role": "user", "content": want})
+	}
+}
+
+// normaliseTimeContextBlocks is normaliseTimeContext for a Messages user
+// message: the reading is its own trailing text block, replaced, removed or
+// appended as a block (a second user message in a row would break the
+// Messages API's turn alternation).
+func normaliseTimeContextBlocks(body map[string]any, msgs []any, last int, want string) {
+	m := msgs[last].(map[string]any)
+	c := m["content"].([]any)
+	i, _ := timeContextBlock(m)
+	switch {
+	case i >= 0 && want != "":
+		part := c[i].(map[string]any)
+		text, _ := part["text"].(string)
+		at := timeContextSpan(text)
+		part["text"] = text[:at] + want
+	case i >= 0 && want == "":
+		part := c[i].(map[string]any)
+		text, _ := part["text"].(string)
+		if at := timeContextSpan(text); at > 0 && strings.TrimSpace(strings.TrimSuffix(text[:at], "<system-reminder>\n")) != "" {
+			// The reading shares its block with other text: keep the rest.
+			part["text"] = strings.TrimRight(text[:at], "\n")
+			return
+		}
+		rest := append(c[:i:i], c[i+1:]...)
+		if len(rest) == 0 {
+			body["messages"] = append(msgs[:last:last], msgs[last+1:]...)
+			return
+		}
+		m["content"] = rest
+	case i < 0 && want != "":
+		m["content"] = append(c, map[string]any{"type": "text", "text": timeContextWrapped(want)})
 	}
 }
 
