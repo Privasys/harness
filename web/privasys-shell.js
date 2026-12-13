@@ -27,7 +27,7 @@
 // (vendor/privasys-auth-client.iife.js -> window.Privasys); this module uses
 // window.Privasys.AuthFrame. No bundler, no npm install in the enclave image.
 
-/** @typedef {import('@privasys/auth').SealedSession} SealedSession */
+/** @typedef {import('@privasys/auth').AppChannel} SealedSession */
 
 // --- configuration ---------------------------------------------------------
 // Deploy-time overridable via a `window.__PRIVASYS_CFG__ = {...}` <script>
@@ -143,7 +143,7 @@ async function start() {
         return;
     }
     setGate(el('div', { class: 'pv-connecting' }, spinnerCard('Loading…', null)));
-    const existing = await ensureFrame().getSession().catch(() => null);
+    const existing = await storedSession();
     if (!existing || !existing.token) {
         showLanding();
         countLandingVisit();
@@ -183,16 +183,18 @@ async function run() {
     ensureFrame();
 
     try {
-        // connect(): silent restore -> one-tap re-approval -> full ceremony,
-        // all rendered by the SDK. Resolves with the sealed session once the
-        // enclave is attested and the transport is live.
-        const res = await frame.connect();
-        clearConnecting();
+        // connect(): silent restore or the full ceremony, rendered by the SDK.
+        // It resolves with the Privasys ID session; app() then opens the
+        // sealed channel to the harness enclave, attested, which the wallet
+        // approved in the same ceremony (config.apps).
+        const session = await frame.connect();
         // The user's Display Name (`name` claim, granted under the `profile`
         // scope) rides the session access token — decode it for the sidebar
         // User row. Presentation only: authorisation stays claim-blind.
-        userDisplayName = claimFromJwt(res.accessToken, 'name');
-        if (!res.session) {
+        userDisplayName = claimFromJwt(session.token, 'name');
+        const channel = await frame.app(CFG.appHost);
+        clearConnecting();
+        if (channel.transport !== 'sealed') {
             showAuthFallback(
                 'Signed in, but the enclave returned no sealed session. The harness ' +
                 'requires end-to-end encryption. Please try again.',
@@ -200,7 +202,7 @@ async function run() {
             );
             return;
         }
-        sealed = res.session;
+        sealed = channel;
         followSession(sealed);
         onAuthenticated();
     } catch (err) {
@@ -392,9 +394,7 @@ async function showBrandLanding(src) {
 function ensureFrame() {
     if (frame) return frame;
     frame = new AuthFrame({
-        apiBase: CFG.apiBase,
         authOrigin: CFG.authOrigin,
-        rpId: CFG.rpId,
         clientId: CFG.clientId,
         // The platform audience the sign-in token is for. Unset keeps the
         // identity provider's default (production); a deployment on another
@@ -424,10 +424,33 @@ function ensureFrame() {
             displayName: 'Privasys Harness',
             logoUrl: location.origin + '/privasys/privasys-logo.mini.svg'
         },
-        // Establish the sealed transport against the harness enclave.
-        sessionRelay: { appHost: CFG.appHost }
+        // The harness enclave the wallet approves in the same ceremony, so
+        // app() opens the sealed channel without a second request.
+        apps: [CFG.appHost]
     });
     return frame;
+}
+
+/** The stored Privasys ID session, or null: the frame's first report. */
+function storedSession() {
+    return new Promise((resolve) => {
+        let done = false;
+        let off = null;
+        const finish = (s) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (off) off();
+            resolve(s && s.token ? s : null);
+        };
+        const timer = setTimeout(() => finish(null), 8000);
+        try {
+            off = ensureFrame().onSessionChange(finish);
+            if (done) off();
+        } catch {
+            finish(null);
+        }
+    });
 }
 
 // Minimal fallback shown ONLY on error/cancel (never during the normal SDK
@@ -635,23 +658,30 @@ function socketFailed() {
     return Math.min(60000, 500 * 2 ** Math.min(transportHealth.failures - 1, 7));
 }
 
-/** Put a renewed session in place and show the page again. */
-function sessionRenewed(session) {
-    sealed = session;
-    transport.session = session;
-    /** @type {any} */ (window).__PRIVASYS_SEALED__ = session;
+/** The channel works again: show the page. The SDK re-opens the same
+ *  channel object, so dsh's transport needs no swap. */
+function sessionRenewed() {
     transportHealth.failures = 0;
     recovering = false;
     hideGate();
 }
 
-/** Follow the sealed session's liveness (see the SDK's SealedSessionState). */
-function followSession(session) {
-    if (!session || typeof session.onState !== 'function') return;
-    session.onState((state) => {
-        if (state.status === 'reapproval-required' || state.status === 'signed-out') {
-            showSessionEnded(state);
-        }
+/** Follow the sealed channel's state (the SDK's AppChannel.state):
+ *  `reconnecting` is the SDK's own silent recovery; `signed-out` needs the
+ *  holder. A silent app() first: it re-opens the channel when no approval
+ *  is needed, and otherwise says why one is, without asking the wallet. */
+function followSession(channel) {
+    if (!channel || typeof channel.onState !== 'function') return;
+    channel.onState((state) => {
+        if (state !== 'signed-out' || recovering) return;
+        frame.app(CFG.appHost, { silent: true }).then(
+            () => sessionRenewed(),
+            (err) => {
+                const m = msg(err);
+                const reason = m.startsWith('approval-required:') ? m.slice('approval-required:'.length) : null;
+                showSessionEnded({ reason: reason || (frame.session ? null : 'session-expired') });
+            }
+        );
     });
 }
 
@@ -671,17 +701,19 @@ function showSessionEnded(state) {
         el('button', { class: 'pv-btn pv-btn-primary', onclick: () => void reconnect() }, 'Reconnect')));
 }
 
-/** The click: connect() on the same frame; the SDK draws the approval or
- *  the sign-in in the gate and re-points the session dsh already holds. */
+/** The click: connect() on the same frame (the sign-in in the gate, only
+ *  when the Privasys ID session ended), then app(), which may put an
+ *  approval on the phone and re-opens the channel dsh already holds. */
 async function reconnect() {
     if (recovering || !frame) return;
     recovering = true;
     gate.replaceChildren();
     gate.classList.remove('pv-hidden');
     try {
-        const res = await frame.connect();
-        if (!res || !res.session) throw new Error('no sealed session');
-        sessionRenewed(res.session);
+        await frame.connect();
+        const channel = await frame.app(CFG.appHost);
+        if (channel !== sealed) throw new Error('a different channel');
+        sessionRenewed();
     } catch (err) {
         recovering = false;
         console.warn('[privasys-shell] reconnect failed:', msg(err));
@@ -732,13 +764,7 @@ class SealedWebSocketAdapter extends EventTarget {
         this._done = false;
         const ref = { a: this };
         this._ref = ref;
-        try {
-            this._sws = session.openWebSocket(path);
-        } catch (err) {
-            this._sws = null;
-            this._finish(1006, msg(err), false);
-            return;
-        }
+        this._sws = null;
         this._timer = setTimeout(() => {
             const a = ref.a;
             if (a && a.readyState === 0) {
@@ -746,6 +772,24 @@ class SealedWebSocketAdapter extends EventTarget {
                 a._finish(1006, 'the sealed socket did not open in time', false);
             }
         }, SOCKET_OPEN_TIMEOUT_MS);
+        // The channel hands the socket over asynchronously (SDK 1.x).
+        Promise.resolve()
+            .then(() => session.openWebSocket(path))
+            .then(
+                (sws) => {
+                    const a = ref.a;
+                    if (!a || a._done) {
+                        try { sws.close(1000, 'closed before open'); } catch { /* ignore */ }
+                        return;
+                    }
+                    a._attach(sws, ref);
+                },
+                (err) => { const a = ref.a; if (a) a._finish(1006, msg(err), false); }
+            );
+    }
+    /** Wire the SDK socket's events to this adapter, through `ref`. */
+    _attach(sws, ref) {
+        this._sws = sws;
         this._sws.ready.then(
             () => {
                 const a = ref.a;
@@ -818,18 +862,18 @@ function mountChrome() {
     chrome.classList.remove('pv-hidden');
 }
 
-// Clear the sealed session and re-gate. clearSession() tells the SDK's session
-// iframe to forget stored credentials so the reload shows the ceremony again
-// instead of silently restoring. Best-effort: even if clearSession is missing
-// or throws, we still reload into the gate.
+// Clear the session and re-gate. signOut() tells the SDK's session frame to
+// forget the stored session so the reload shows the ceremony again instead of
+// silently restoring. Best-effort: even if signOut throws, we still reload
+// into the gate.
 let loggingOut = false;
 async function logout() {
     if (loggingOut) return;
     loggingOut = true;
     try {
-        if (frame && typeof frame.clearSession === 'function') await frame.clearSession();
+        if (frame) await frame.signOut();
     } catch (err) {
-        console.warn('[privasys-shell] clearSession failed; reloading anyway:', err);
+        console.warn('[privasys-shell] signOut failed; reloading anyway:', err);
     }
     try {
         delete (/** @type {any} */ (window)).__PRIVASYS_SEALED__;
@@ -872,13 +916,9 @@ function claimFromJwt(jwt, claim) {
     attestUrl: CFG.attestBase + '/api/v1/apps/' + CFG.appId + '/attest',
     verifyQuoteUrl: CFG.verifyQuoteUrl,
     getTokenForAudience: async (audience) => {
-        if (!frame || typeof frame.getTokenForAudience !== 'function') {
-            throw new Error('auth frame not ready');
-        }
-        // The mint runs through the persistent session iframe; prime it first
-        // ("no active session iframe; call getSession() first").
-        await frame.getSession().catch(() => null);
-        return frame.getTokenForAudience(audience);
+        if (!frame) throw new Error('auth frame not ready');
+        // Minted by the persistent session frame, beside the session's own token.
+        return frame.token(audience);
     }
 };
 
