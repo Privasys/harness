@@ -132,3 +132,106 @@ func idOf(entry *yaml.Node) string {
 	}
 	return ""
 }
+
+// A saved default model the deployment no longer offers.
+//
+// dsh's model picker writes the holder's choice into the profile layer
+// (`agent-default-model`, `config.model`), and that layer outlives a restart.
+// When the deployment retires a model, the saved choice still names it and
+// every new session fails on its first call ("the model ... does not exist")
+// until the holder picks again. So at worker start a saved default that the
+// deployment's own composition does not offer is dropped, and the
+// deployment's default applies. A saved choice of a model it does offer is
+// kept, and so is everything when the offered list cannot be read.
+
+// offeredModels returns the model ids the deployment's patch offers: every
+// `id` under a `models:` list anywhere in it. Nil when it cannot be read.
+func offeredModels(raw []byte) map[string]bool {
+	var doc yaml.Node
+	if yaml.Unmarshal(raw, &doc) != nil {
+		return nil
+	}
+	ids := map[string]bool{}
+	var walk func(n *yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				k, v := n.Content[i], n.Content[i+1]
+				if k.Value == "models" && v.Kind == yaml.SequenceNode {
+					for _, m := range v.Content {
+						if id := scalarField(m, "id"); id != "" {
+							ids[id] = true
+						}
+					}
+				}
+			}
+		}
+		for _, c := range n.Content {
+			walk(c)
+		}
+	}
+	walk(&doc)
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
+}
+
+// dropRetiredDefaultModel removes an `agent-default-model` entry whose
+// `config.model` is not offered. It returns the layer to keep (nil when
+// nothing is left) and whether it dropped one.
+func dropRetiredDefaultModel(kept []byte, offered map[string]bool) ([]byte, bool) {
+	if len(kept) == 0 || len(offered) == 0 {
+		return kept, false
+	}
+	var doc yaml.Node
+	if yaml.Unmarshal(kept, &doc) != nil || doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.SequenceNode {
+		return kept, false
+	}
+	seq := doc.Content[0]
+	out := &yaml.Node{Kind: yaml.SequenceNode}
+	droppedOne := false
+	for _, entry := range seq.Content {
+		if idOf(entry) == "agent-default-model" {
+			if model := scalarField(mapField(entry, "config"), "model"); model != "" && !offered[model] {
+				droppedOne = true
+				continue
+			}
+		}
+		out.Content = append(out.Content, entry)
+	}
+	if !droppedOne {
+		return kept, false
+	}
+	if len(out.Content) == 0 {
+		return nil, true
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if enc.Encode(out) != nil {
+		return kept, false
+	}
+	_ = enc.Close()
+	return buf.Bytes(), true
+}
+
+func mapField(n *yaml.Node, key string) *yaml.Node {
+	if n == nil || n.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == key {
+			return n.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func scalarField(n *yaml.Node, key string) string {
+	v := mapField(n, key)
+	if v == nil || v.Kind != yaml.ScalarNode {
+		return ""
+	}
+	return strings.TrimSpace(v.Value)
+}

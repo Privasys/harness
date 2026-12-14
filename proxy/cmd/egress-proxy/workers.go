@@ -673,12 +673,22 @@ func refreshProfiles(src, dst string) error {
 	if out, err := exec.Command("cp", "-a", src+"/.", dst+"/").CombinedOutput(); err != nil {
 		return fmt.Errorf("copy %s: %s (%v)", src, strings.TrimSpace(string(out)), err)
 	}
+	var offered map[string]bool
+	if raw, err := os.ReadFile(envOr("HARNESS_PROFILE_PATCH", "/app/profile.cordis.yml")); err == nil {
+		offered = offeredModels(raw)
+	}
 	for name, raw := range userLayers {
 		// Only what dsh's own settings writers produce survives a restart
 		// (profilelayer.go).
 		kept, dropped := sanitizeUserLayer(raw)
 		if len(dropped) > 0 {
 			log.Printf("[workers] profile %s: dropped %d user-layer entries this deployment does not compose: %s", name, len(dropped), strings.Join(dropped, ", "))
+		}
+		// A saved default model this deployment no longer offers gives way
+		// to the deployment's own default.
+		var retired bool
+		if kept, retired = dropRetiredDefaultModel(kept, offered); retired {
+			log.Printf("[workers] profile %s: the saved default model is no longer offered; the deployment default applies", name)
 		}
 		if kept == nil {
 			continue
