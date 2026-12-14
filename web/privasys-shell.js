@@ -491,78 +491,34 @@ function onAuthenticated() {
     }
 }
 
-// --- sealed transport injection (dsh alpha @Remote gateway) ----------------
-// The alpha removed the legacy APIProxy (AbstractApiClient) that our old
-// overlay subclassed. dsh now reads a single global seam,
-// `window.__DSH_TRANSPORT__ = { fetch }`, for all unary /api RPC, and — when no
-// in-process stream carrier is provided — opens ONE multiplexed WebSocket at
-// `/api/remote.mux` for events + every @Remote stream. We inject both here
-// from our vanilla shell, so NO dsh transport source is patched:
-//   * unary /api  -> sealed.request() over sealed HTTP (FIFO-ordered: the relay
-//     enforces a strict monotonic c2s HTTP counter, so concurrent frames must
-//     arrive in order — same fix as before, now here instead of in a TS carrier)
-//   * /api/remote.mux -> sealed.openWebSocket(); we intercept ONLY that URL and
-//     adapt the SDK's SealedWebSocket (ready/onMessage/onClose callbacks, binary
-//     sealed frames) to the native WebSocket API dsh's mux client expects
-//     (addEventListener + string message data). dsh's mux code is untouched.
-const SEALED_WS_SUBPROTOCOL = 'privasys.sealed.v1';
+// --- sealed transport injection (dsh @Remote gateway) ----------------------
+// dsh reads one global seam, `window.__DSH_TRANSPORT__ = { fetch }`, for all
+// unary /api RPC, and opens ONE multiplexed WebSocket at `/api/remote.mux` for
+// events and every @Remote stream. Both go over the sealed channel to the
+// harness enclave, so no dsh transport source is patched:
+//   * fetch -> channel.fetch(): the SDK puts concurrent sealed requests on
+//     the wire in counter order (the relay refuses an out-of-order frame as a
+//     replay), and releases a call that has hung for 30 s.
+//   * /api/remote.mux and the harness's own /privasys/*/events sockets ->
+//     channel.webSocket(path, { messages: 'text' }), which has the browser
+//     WebSocket's surface; dsh's mux client and the overlay sockets each
+//     redial with their own back-off.
 const MUX_PATH = '/api/remote.mux';
 // The proxy's own sealed event sockets (capability_api.go): /privasys/*/events.
 const HARNESS_EVENTS_PREFIX = '/privasys/';
 
-// The session the transport uses. Replaced in place when an expired session
-// is renewed (recoverSession), so dsh's own reconnects land on the new one.
-const transport = { session: /** @type {any} */ (null) };
-
-function installSealedTransport(session) {
-    transport.session = session;
-    // Unary RPC: FIFO chain so sealed HTTP frames reach the relay in counter
-    // order (out-of-order = 401 replay -> "connection lost" storm).
-    // A call that has not answered in STALL_MS no longer holds the queue:
-    // its frame left in order long ago (the counter is taken when the task
-    // starts, and the relay accepts a gap), so the calls behind it may go.
-    // Without this, one hung call left every later press with nothing on
-    // the wire and no error (Settings → Storage, 2026-10-27). The culprit
-    // is named in the console so it can be found.
-    const STALL_MS = 30000;
-    let chain = Promise.resolve();
-    const enqueue = (task, label) => {
-        const run = chain.then(task, task);
-        const released = new Promise((resolve) => {
-            const t = setTimeout(() => {
-                console.warn(`[privasys] sealed call still unanswered after ${STALL_MS / 1000} s, releasing the queue: ${label}`);
-                resolve();
-            }, STALL_MS);
-            run.then(() => { clearTimeout(t); resolve(); }, () => { clearTimeout(t); resolve(); });
-        });
-        chain = released;
-        return run;
-    };
+function installSealedTransport(channel) {
     async function sealedFetch(input, init) {
-        const url = typeof input === 'string' ? new URL(input, location.origin) : input;
-        const path = url.pathname + url.search;
-        const method = (init && init.method ? init.method : 'GET').toUpperCase();
+        const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const url = new URL(raw, location.origin);
         // dsh's hot-module-reload channel: an event stream the client opens at
         // boot. The hmr row is not in this composition (gen-bundle.mjs), so
         // the right answer is the 404 the Host gives, and it is given here
         // without a sealed frame: as a sealed call it answered nothing and
-        // held the unary queue behind it for 30 s (2026-10-27).
+        // held the calls behind it for 30 s (2026-10-27).
         if (url.pathname === '/plugins/events') return new Response(null, { status: 404 });
-        const body = init && init.body != null ? init.body : undefined;
-        /** @type {any} */
-        let opts;
-        if (init && init.signal) opts = { signal: init.signal };
-        if (init && init.headers) opts = { ...(opts || {}), headers: init.headers };
-        let r;
-        try {
-            r = await enqueue(() => transport.session.request(method, path, body, opts), `${method} ${path}`);
-        } catch (err) {
-            // A rejected request (not an HTTP status) means the sealed channel
-            // itself is gone.
-            if (!(init && init.signal && init.signal.aborted)) socketFailed();
-            throw err;
-        }
-        return new Response(/** @type {any} */ (r.body), { status: r.status });
+        // The path only: the page's origin is not the enclave's host.
+        return channel.fetch(url.pathname + url.search, init);
     }
     // ownsHost: dsh gates its privileged surface (writable Settings, the
     // Models/provider directory, native-open capabilities) on "is the browser
@@ -580,45 +536,30 @@ function installSealedTransport(session) {
     // File uploads. Without a hook, dsh posts a dropped file from a Web
     // Worker with a plain XMLHttpRequest to the host, which bypasses the
     // sealed session, and the enclave refuses an unsealed /api request (the
-    // composer showed "Upload failed"). The hook sends it through the sealed
-    // session like any other call. The body arrives as a Blob or a stream;
-    // the sealed channel carries bytes, so it is read in full first.
-    /** @type {any} */ (window).__DSH_FILE_UPLOAD__ = {
-        fetch: async (input, init) => sealedFetch(input, { ...init, body: await bytesOf(init && init.body) }),
-    };
+    // composer showed "Upload failed"). The hook sends it over the channel
+    // like any other call; channel.fetch reads a Blob or stream body in full.
+    /** @type {any} */ (window).__DSH_FILE_UPLOAD__ = { fetch: sealedFetch };
 
-    // Event downlink: route ONLY the mux socket through the sealed session.
-    // Everything else (incl. the SDK's own sealed socket, which carries the
-    // sealed subprotocol) falls through to the native WebSocket, so we never
-    // recurse into our own interception.
+    // Event downlink: route ONLY the mux socket and the harness's own event
+    // sockets over the channel. A socket is the one carrier the relay does
+    // not serialise, so a push that must wait for the wallet never sits in
+    // front of dsh's calls (a request the proxy held for 25 s made every
+    // workspace action queue behind it, 2026-09-18). Every other URL gets
+    // the native WebSocket.
     const NativeWebSocket = window.WebSocket;
-    function isMux(u) {
-        try { return new URL(u, location.origin).pathname === MUX_PATH; } catch { return false; }
-    }
-    function carriesSealedProto(protocols) {
-        if (!protocols) return false;
-        const arr = Array.isArray(protocols) ? protocols : [protocols];
-        return arr.indexOf(SEALED_WS_SUBPROTOCOL) !== -1;
-    }
-    // The harness's own event sockets ride the same sealed carrier: a socket
-    // is the one channel the relay does not serialise, so a push that must
-    // wait for the wallet never sits in the unary FIFO in front of dsh's
-    // calls (a request the proxy held for 25 s made every workspace action
-    // queue behind it, 2026-09-18).
-    function isHarnessEvents(u) {
+    function sealedPath(u) {
         try {
-            const p = new URL(u, location.origin).pathname;
-            return p.startsWith(HARNESS_EVENTS_PREFIX) && p.endsWith('/events');
-        } catch { return false; }
+            const url = new URL(u, location.origin);
+            const p = url.pathname;
+            if (p === MUX_PATH || (p.startsWith(HARNESS_EVENTS_PREFIX) && p.endsWith('/events'))) {
+                return p + url.search;
+            }
+        } catch { /* not a URL: native */ }
+        return null;
     }
     function InterceptingWebSocket(url, protocols) {
-        if (isMux(url) && !carriesSealedProto(protocols)) {
-            return new SealedWebSocketAdapter(transport.session, MUX_PATH);
-        }
-        if (isHarnessEvents(url) && !carriesSealedProto(protocols)) {
-            const u = new URL(url, location.origin);
-            return new SealedWebSocketAdapter(transport.session, u.pathname + u.search);
-        }
+        const path = sealedPath(url);
+        if (path !== null) return channel.webSocket(path, { messages: 'text' });
         return new NativeWebSocket(url, protocols);
     }
     InterceptingWebSocket.prototype = NativeWebSocket.prototype;
@@ -628,230 +569,36 @@ function installSealedTransport(session) {
     /** @type {any} */ (window).WebSocket = InterceptingWebSocket;
 }
 
-// Transport health, across every sealed socket this page opens.
-//
-// The sealed session slides: the relay ends it after a quarter of an hour
-// without traffic, which is what a tab left alone runs into. The SDK owns
-// the recovery: a socket the enclave refuses for a forgotten session is
-// re-opened on a renewed session by the SDK itself (sdk 0.14.1), silently,
-// with its queued frames intact, and the session object dsh holds stays
-// the same. This shell only FOLLOWS the session's state: when the enclave
-// needs the holder again (the harness or the platform under it changed, or
-// the Privasys ID session ended) the gate asks for one click, and the click
-// runs connect() on the same frame, which may put an approval on the phone.
-// Never automatically: that would send a wallet request to a phone nobody
-// is watching.
-//
-// Socket opens that fail for any other reason (the enclave is down) are
-// paced (exponential, up to a minute) and dsh's carrier keeps trying.
-const transportHealth = { failures: 0 };
-const SOCKET_OPEN_TIMEOUT_MS = 20000;
+// The channel's health. The SDK recovers what it can on its own
+// (`reconnecting`), on the same channel object dsh holds. When it cannot go
+// on without the person (`signed-out`: the harness or the platform under it
+// changed, or the Privasys ID session ended) the SDK's reconnect card asks
+// for one click in the gate, which may put an approval on the phone. Never
+// automatically: that would send a wallet request to a phone nobody is
+// watching.
 let recovering = false;
 
-function socketOpened() {
-    transportHealth.failures = 0;
-}
-
-/** Count a socket that never opened; returns how long to wait before the next try. */
-function socketFailed() {
-    transportHealth.failures++;
-    return Math.min(60000, 500 * 2 ** Math.min(transportHealth.failures - 1, 7));
-}
-
-/** The channel works again: show the page. The SDK re-opens the same
- *  channel object, so dsh's transport needs no swap. */
-function sessionRenewed() {
-    transportHealth.failures = 0;
-    recovering = false;
-    hideGate();
-}
-
-/** Follow the sealed channel's state (the SDK's AppChannel.state):
- *  `reconnecting` is the SDK's own silent recovery; `signed-out` needs the
- *  holder. A silent app() first: it re-opens the channel when no approval
- *  is needed, and otherwise says why one is, without asking the wallet. */
 function followSession(channel) {
     if (!channel || typeof channel.onState !== 'function') return;
     channel.onState((state) => {
         if (state !== 'signed-out' || recovering) return;
-        frame.app(CFG.appHost, { silent: true }).then(
-            () => sessionRenewed(),
+        recovering = true;
+        gate.replaceChildren();
+        gate.classList.remove('pv-hidden');
+        frame.reconnectPrompt(CFG.appHost, { container: gate }).then(
+            () => {
+                recovering = false;
+                hideGate();
+            },
             (err) => {
-                const m = msg(err);
-                const reason = m.startsWith('approval-required:') ? m.slice('approval-required:'.length) : null;
-                showSessionEnded({ reason: reason || (frame.session ? null : 'session-expired') });
+                recovering = false;
+                console.warn('[privasys-shell] reconnect failed:', String((err && err.message) || err));
+                // Closed, a different account or a refused approval: start again cleanly.
+                location.reload();
             }
         );
     });
 }
-
-const ENDED_COPY = {
-    'workload-changed': 'The harness was updated since you last approved it. Your wallet will ask you to verify the new version.',
-    'enc-changed': 'The platform under the harness was upgraded since you last approved it. Your wallet will ask you to verify it again.',
-    'session-expired': 'Your Privasys ID session ended. Sign in again to carry on where you left off.'
-};
-
-function showSessionEnded(state) {
-    if (recovering) return;
-    const why = (state && ENDED_COPY[state.reason]) ||
-        'The encrypted session with the harness needs your approval again. Reconnect to carry on where you left off; your phone may ask you to approve it.';
-    setGate(el('div', { class: 'pv-card pv-center' },
-        el('div', { class: 'pv-card-title' }, 'Your secure session needs you'),
-        el('div', { class: 'pv-card-sub' }, why),
-        el('button', { class: 'pv-btn pv-btn-primary', onclick: () => void reconnect() }, 'Reconnect')));
-}
-
-/** The click: connect() on the same frame (the sign-in in the gate, only
- *  when the Privasys ID session ended), then app(), which may put an
- *  approval on the phone and re-opens the channel dsh already holds. */
-async function reconnect() {
-    if (recovering || !frame) return;
-    recovering = true;
-    gate.replaceChildren();
-    gate.classList.remove('pv-hidden');
-    try {
-        await frame.connect();
-        const channel = await frame.app(CFG.appHost);
-        if (channel !== sealed) throw new Error('a different channel');
-        sessionRenewed();
-    } catch (err) {
-        recovering = false;
-        console.warn('[privasys-shell] reconnect failed:', msg(err));
-        // A different account or a refused approval: start again cleanly.
-        location.reload();
-    }
-}
-
-/** A request body as bytes: a Blob or a stream is read in full; anything else is passed as it is. */
-async function bytesOf(body) {
-    if (body == null) return undefined;
-    if (typeof Blob !== 'undefined' && body instanceof Blob) return new Uint8Array(await body.arrayBuffer());
-    if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
-        const reader = body.getReader();
-        const chunks = [];
-        let size = 0;
-        for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            chunks.push(value);
-            size += value.length;
-        }
-        const out = new Uint8Array(size);
-        let at = 0;
-        for (const c of chunks) { out.set(c, at); at += c.length; }
-        return out;
-    }
-    return body;
-}
-
-// Adapts an SDK SealedWebSocket to the browser WebSocket surface dsh's mux
-// client uses: addEventListener('open'|'message'|'close'|'error'), readyState
-// vs WebSocket.OPEN, send(string), close(code,reason). dsh requires text
-// message data, so inbound sealed bytes are UTF-8 decoded to a string.
-//
-// The SDK keeps the callbacks registered here for as long as it keeps the
-// socket, which for a dead session is for ever. They therefore reach the
-// adapter only through `ref`, cut when the socket is over, so what the SDK
-// retains is an empty box and not the adapter with every listener dsh hung
-// on it.
-class SealedWebSocketAdapter extends EventTarget {
-    constructor(session, path) {
-        super();
-        this.CONNECTING = 0; this.OPEN = 1; this.CLOSING = 2; this.CLOSED = 3;
-        this.readyState = 0;
-        this.binaryType = 'blob';
-        this._decoder = new TextDecoder();
-        this._done = false;
-        const ref = { a: this };
-        this._ref = ref;
-        this._sws = null;
-        this._timer = setTimeout(() => {
-            const a = ref.a;
-            if (a && a.readyState === 0) {
-                try { a._sws && a._sws.close(4008, 'open timed out'); } catch { /* ignore */ }
-                a._finish(1006, 'the sealed socket did not open in time', false);
-            }
-        }, SOCKET_OPEN_TIMEOUT_MS);
-        // The channel hands the socket over asynchronously (SDK 1.x).
-        Promise.resolve()
-            .then(() => session.openWebSocket(path))
-            .then(
-                (sws) => {
-                    const a = ref.a;
-                    if (!a || a._done) {
-                        try { sws.close(1000, 'closed before open'); } catch { /* ignore */ }
-                        return;
-                    }
-                    a._attach(sws, ref);
-                },
-                (err) => { const a = ref.a; if (a) a._finish(1006, msg(err), false); }
-            );
-    }
-    /** Wire the SDK socket's events to this adapter, through `ref`. */
-    _attach(sws, ref) {
-        this._sws = sws;
-        this._sws.ready.then(
-            () => {
-                const a = ref.a;
-                if (!a || a._done) return;
-                clearTimeout(a._timer);
-                a.readyState = 1;
-                socketOpened();
-                a.dispatchEvent(new Event('open'));
-            },
-            (err) => { const a = ref.a; if (a) a._finish(1006, msg(err), false); }
-        );
-        this._unsub = this._sws.onMessage((bytes) => {
-            const a = ref.a;
-            if (a && a.readyState === 1) {
-                a.dispatchEvent(new MessageEvent('message', { data: a._decoder.decode(bytes) }));
-            }
-        });
-        this._sws.onClose((info) => {
-            const a = ref.a;
-            if (a) a._finish(info.code, info.reason, info.wasClean);
-        });
-        this._sws.onError(() => {
-            const a = ref.a;
-            if (a && !a._done) a.dispatchEvent(new Event('error'));
-        });
-    }
-    send(data) {
-        // dsh sends JSON text; the SDK seals it into a binary frame.
-        if (this.readyState !== 1 || !this._sws) throw new Error('the sealed socket is not open');
-        this._sws.send(data);
-    }
-    close(code, reason) {
-        if (this._done) return;
-        try { if (this._sws) this._sws.close(code, reason); } catch { /* ignore */ }
-        // A native socket reports its close on its own; this one waits for the
-        // sealed frame to confirm, which a dead session never does. Say it now.
-        this._finish(typeof code === 'number' ? code : 1000, reason || '', true);
-    }
-    /** The socket is over: say so once, and let go of everything. */
-    _finish(code, reason, wasClean) {
-        if (this._done) return;
-        this._done = true;
-        const opened = this.readyState === 1;
-        this.readyState = 3;
-        clearTimeout(this._timer);
-        try { if (this._unsub) this._unsub(); } catch { /* ignore */ }
-        this._unsub = null;
-        this._sws = null;
-        if (this._ref) this._ref.a = null;
-        // A socket that never opened is paced, so a dead session costs one
-        // attempt a minute at worst rather than a tight loop.
-        const delay = opened ? 0 : socketFailed();
-        const fire = () => {
-            if (!opened && !wasClean) this.dispatchEvent(new Event('error'));
-            this.dispatchEvent(new CloseEvent('close', { code, reason, wasClean }));
-        };
-        if (delay > 0) setTimeout(fire, delay);
-        else queueMicrotask(fire);
-    }
-}
-function msg(err) { return String((err && err.message) || err || 'error'); }
-function noop() { /* keep the FIFO chain alive regardless of task outcome */ }
 
 // The Secure Hardware Attestation and User (Sign out) controls live in dsh's
 // left sidebar foot (overlay/brand/PrivasysAttestation.tsx + PrivasysRows.tsx)
