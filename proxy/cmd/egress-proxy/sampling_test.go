@@ -242,8 +242,8 @@ func TestReplay_ConsumesMatchingStepsOnly(t *testing.T) {
 	}
 	r = prepareModelCall(completionRequest(t, "child", completionBody(t, timeText)), book, "alice")
 	call = modelCallOf(r)
-	if call.Replay == nil || call.ReplaySkipped != replaySkipBeyond || call.Pins != nil {
-		t.Fatalf("a call beyond the recorded steps must be annotated as such and left unpinned: %+v", call)
+	if call.Replay == nil || call.ReplaySkipped != replaySkipBeyond || call.Pins.empty() || call.PromptMatch != nil {
+		t.Fatalf("a call beyond the recorded steps must be annotated as such, keep the recorded pins and carry no prompt verdict: %+v", call)
 	}
 	// Past the grace period the exhausted plan is gone.
 	book.mu.Lock()

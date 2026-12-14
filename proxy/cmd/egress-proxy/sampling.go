@@ -181,6 +181,10 @@ type replayPlan struct {
 	// replay, and named as beyond it, instead of looking like an ordinary
 	// unpinned call. Zero while steps remain.
 	done time.Time
+	// last holds the pins of the step consumed last. A call beyond the
+	// recorded turn runs under them, so the replay keeps the recorded seed
+	// and strict mode to its end instead of drawing a fresh seed.
+	last *samplingPins
 }
 
 // replayGrace is how long an exhausted plan keeps annotating the session's
@@ -348,7 +352,11 @@ func (b *samplingBook) takeReplayStep(sub, session string, messages, tools int) 
 			}
 			return nil, nil, 0, ""
 		}
-		return nil, &o, e.Replay.Consumed, replaySkipBeyond
+		var last *replayStep
+		if e.Replay.last != nil {
+			last = &replayStep{samplingPins: *e.Replay.last}
+		}
+		return last, &o, e.Replay.Consumed, replaySkipBeyond
 	}
 	next := e.Replay.Steps[0]
 	if next.MessagesCount != messages || next.ToolsCount != tools {
@@ -357,6 +365,8 @@ func (b *samplingBook) takeReplayStep(sub, session string, messages, tools int) 
 	}
 	e.Replay.Steps = e.Replay.Steps[1:]
 	e.Replay.Consumed++
+	p := next.samplingPins
+	e.Replay.last = &p
 	o := e.Replay.Of
 	idx := e.Replay.Consumed
 	if len(e.Replay.Steps) == 0 {
@@ -536,7 +546,13 @@ func prepareModelCall(r *http.Request, book *samplingBook, sub string) *http.Req
 		call.Replay = of
 		call.ReplayStep = idx
 		call.ReplaySkipped = skipped
-		if step != nil {
+		if step != nil && skipped == replaySkipBeyond {
+			// Beyond the recorded turn: the recorded pins, nothing else
+			// (no recorded prompt or time to hold the call to).
+			p := step.samplingPins
+			p.apply(body)
+			call.Pins = &p
+		} else if step != nil {
 			normaliseTimeContext(body, step.TimeContext)
 			step.samplingPins.apply(body)
 			if step.DynamicContext != "" {
@@ -558,10 +574,15 @@ func prepareModelCall(r *http.Request, book *samplingBook, sub string) *http.Req
 	}
 	call.PromptDigest = promptDigest(body)
 	call.TimeContext = trailingTimeContext(body)
+	parts := splitPrompt(body)
 	if call.ExpectedDigest != "" {
 		match := call.ExpectedDigest == call.PromptDigest
 		call.PromptMatch = &match
+		if !match {
+			log.Printf("[egress-proxy sampling] replay step %d left the record: %s", call.ReplayStep, promptParts.explain(call.ExpectedDigest, parts))
+		}
 	}
+	promptParts.remember(call.PromptDigest, parts)
 	// A pinned call (a replay step, or a session whose sampling the user
 	// pinned) asks Confidential AI for its strict KV-cache mode: a
 	// single-use cache salt, so the whole prompt is prefilled fresh.
