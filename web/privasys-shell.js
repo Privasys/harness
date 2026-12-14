@@ -518,7 +518,10 @@ function installSealedTransport(channel) {
         // held the calls behind it for 30 s (2026-10-27).
         if (url.pathname === '/plugins/events') return new Response(null, { status: 404 });
         // The path only: the page's origin is not the enclave's host.
-        return channel.fetch(url.pathname + url.search, init);
+        // timeout 0: no deadline of the SDK's own (60 s by default). Some
+        // calls rightly wait longer (an upload, a request held for the
+        // wallet), and dsh aborts its own through init.signal, as before.
+        return channel.fetch(url.pathname + url.search, { ...init, timeout: 0 });
     }
     // ownsHost: dsh gates its privileged surface (writable Settings, the
     // Models/provider directory, native-open capabilities) on "is the browser
