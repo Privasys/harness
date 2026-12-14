@@ -586,7 +586,14 @@ function followSession(channel) {
         gate.replaceChildren();
         gate.classList.remove('pv-hidden');
         frame.reconnectPrompt(CFG.appHost, { container: gate }).then(
-            () => {
+            (back) => {
+                // Only the same channel, still sealed, carries on: dsh's
+                // transport holds that object, and the harness refuses an
+                // unsealed one. Anything else starts again cleanly.
+                if (back !== sealed || back.transport !== 'sealed') {
+                    location.reload();
+                    return;
+                }
                 recovering = false;
                 hideGate();
             },
