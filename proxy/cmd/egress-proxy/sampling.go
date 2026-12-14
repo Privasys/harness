@@ -738,6 +738,20 @@ func timeContextSpan(text string) int {
 // message, or "" when the request carries none.
 func trailingTimeContext(body map[string]any) string {
 	msgs, _ := body["messages"].([]any)
+	if at := turnUserIndex(msgs); at >= 0 && at < len(msgs)-1 {
+		// A later step of a turn: the reading is in the turn's own user
+		// message, behind the model's calls and their results.
+		m := msgs[at].(map[string]any)
+		if i, reading := timeContextBlock(m); i >= 0 {
+			return reading
+		}
+		if text, ok := messageText(m); ok {
+			if at := timeContextSpan(text); at >= 0 {
+				return text[at:]
+			}
+		}
+		return ""
+	}
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m, ok := msgs[i].(map[string]any)
 		if !ok {
@@ -767,6 +781,34 @@ func trailingTimeContext(body map[string]any) string {
 // and removed when the recorded step had none.
 func normaliseTimeContext(body map[string]any, want string) {
 	msgs, _ := body["messages"].([]any)
+	if at := turnUserIndex(msgs); at >= 0 && at < len(msgs)-1 {
+		// A later step of a turn (the model called a tool and its result
+		// came back): dsh rebuilds the turn's user message, reading and all,
+		// from its own history, so the reading it carries is this run's, not
+		// the record's. It is set to the recorded one in place. Only
+		// replaced: a record made before steps were read this way has no
+		// reading for a later step, and that is no reason to remove one.
+		if want == "" {
+			return
+		}
+		m := msgs[at].(map[string]any)
+		if c, ok := m["content"].([]any); ok {
+			if i, _ := timeContextBlock(m); i >= 0 {
+				part := c[i].(map[string]any)
+				text, _ := part["text"].(string)
+				if at := timeContextSpan(text); at >= 0 {
+					part["text"] = text[:at] + want
+				}
+			}
+			return
+		}
+		if text, ok := messageText(m); ok {
+			if at := timeContextSpan(text); at >= 0 {
+				setMessageText(m, text[:at]+want)
+			}
+		}
+		return
+	}
 	if n := len(msgs); n > 0 {
 		if m, ok := msgs[n-1].(map[string]any); ok && m["role"] == "user" {
 			if _, blocks := m["content"].([]any); blocks {
@@ -959,4 +1001,44 @@ func registerSamplingAPI(mux *http.ServeMux, book *samplingBook) {
 		book.del(sub, session)
 		respond(w, session, nil)
 	})
+}
+
+// turnUserIndex is the index of the current turn's own user message: the
+// last user message that is not only tool results, found by walking back
+// over the model's calls and their results. -1 when there is none.
+func turnUserIndex(msgs []any) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m, ok := msgs[i].(map[string]any)
+		if !ok {
+			return -1
+		}
+		switch m["role"] {
+		case "assistant":
+			continue
+		case "user":
+			if toolResultsOnly(m) {
+				continue
+			}
+			return i
+		default:
+			return -1
+		}
+	}
+	return -1
+}
+
+// toolResultsOnly reports a user message whose content is tool results and
+// nothing else.
+func toolResultsOnly(m map[string]any) bool {
+	c, ok := m["content"].([]any)
+	if !ok || len(c) == 0 {
+		return false
+	}
+	for _, p := range c {
+		pm, ok := p.(map[string]any)
+		if !ok || pm["type"] != "tool_result" {
+			return false
+		}
+	}
+	return true
 }
