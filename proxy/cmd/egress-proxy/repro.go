@@ -5,8 +5,6 @@ package main
 
 import (
 	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,13 +50,13 @@ type reproFields struct {
 	DynamicContext string `json:"dynamic_context"`
 }
 
-// shortDigest is the first 12 hex digits of SHA-256(s), "-" for "".
-func shortDigest(s string) string {
+// presence is "yes" for a value and "-" for none: what a log may say about
+// a value it must not carry.
+func presence(s string) string {
 	if s == "" {
 		return "-"
 	}
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])[:12]
+	return "yes"
 }
 
 // logRepro writes the audit line for one reproducibility block and returns
@@ -76,14 +74,17 @@ func logRepro(where string, raw json.RawMessage, call *modelCall) {
 	if f.CachedTokens != nil {
 		cached = *f.CachedTokens
 	}
+	// The dynamic context is the clock Confidential AI stamped: a value
+	// anyone can guess to the second, so its digest would say nothing a log
+	// should carry. Only whether one was stamped is logged.
 	log.Printf("[egress-proxy repro] %s request_id=%s model=%s seed=%d vllm=%s cached_tokens=%d kv=%s dynctx=%s",
-		where, f.RequestID, f.Model, seed, f.VLLMVersion, cached, f.KVCacheMode, shortDigest(f.DynamicContext))
+		where, f.RequestID, f.Model, seed, f.VLLMVersion, cached, f.KVCacheMode, presence(f.DynamicContext))
 	if call != nil && call.ExpectedDynamicContext != "" {
 		match := f.DynamicContext == call.ExpectedDynamicContext
 		call.DynamicContextMatch = &match
 		if !match {
-			log.Printf("[egress-proxy repro] request %s replayed with dynamic context %s but the model stamped %s",
-				call.RequestID, shortDigest(call.ExpectedDynamicContext), shortDigest(f.DynamicContext))
+			log.Printf("[egress-proxy repro] request %s replayed a recorded dynamic context but the model stamped another",
+				call.RequestID)
 		}
 	}
 }

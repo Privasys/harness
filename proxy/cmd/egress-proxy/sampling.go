@@ -608,9 +608,13 @@ func prepareModelCall(r *http.Request, book *samplingBook, sub string) *http.Req
 		if call.PromptMatch != nil {
 			match = fmt.Sprint(*call.PromptMatch)
 		}
-		log.Printf("[egress-proxy sampling] request %s session=%.8s pins=%v replay=%v skipped=%q prompt_match=%s digest=%.12s dynctx=%s",
-			call.RequestID, call.Session, !call.Pins.empty(), call.Replay != nil, call.ReplaySkipped, match, call.PromptDigest,
-			shortDigest(r.Header.Get("X-Privasys-Dynamic-Context")))
+		// No prompt digest here: an unkeyed digest of a prompt whose system
+		// text and tools are fixed per deployment lets a short user message
+		// be confirmed by guessing, and these logs leave the enclave. The
+		// digest goes only to the user's own browser, in the call's record.
+		log.Printf("[egress-proxy sampling] request %s session=%.8s pins=%v replay=%v skipped=%q prompt_match=%s dynctx=%s",
+			call.RequestID, call.Session, !call.Pins.empty(), call.Replay != nil, call.ReplaySkipped, match,
+			presence(r.Header.Get("X-Privasys-Dynamic-Context")))
 	}
 	return r.WithContext(context.WithValue(r.Context(), modelCallKey{}, call))
 }
