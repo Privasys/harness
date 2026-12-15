@@ -572,9 +572,13 @@ func prepareModelCall(r *http.Request, book *samplingBook, sub string) *http.Req
 		entry.Pins.apply(body)
 		call.Pins = entry.Pins
 	}
-	call.PromptDigest = promptDigest(body)
+	// The digest and its parts are taken over what the model reads: a
+	// thinking block's signature is a random value vLLM gives each block,
+	// dropped before the chat template, so it is left out (promptView).
+	view := promptView(body)
+	call.PromptDigest = promptDigest(view)
 	call.TimeContext = trailingTimeContext(body)
-	parts := splitPrompt(body)
+	parts := splitPrompt(view)
 	if call.ExpectedDigest != "" {
 		match := call.ExpectedDigest == call.PromptDigest
 		call.PromptMatch = &match
@@ -645,6 +649,11 @@ func requestShape(body map[string]any) (messages, tools int) {
 // prompt. Go marshals map keys sorted, so two
 // requests with the same content fold to the same digest whatever field
 // order dsh emitted.
+//
+// It is a replay-matching record of what the model reads, not an integrity
+// proof of the exact request bytes: callers pass promptView(body), which
+// leaves out thinking-block signatures (random per block, never part of the
+// model's input).
 func promptDigest(body map[string]any) string {
 	sub := map[string]any{}
 	for _, k := range []string{"model", "system", "messages", "tools", "tool_choice", "thinking", "reasoning_effort", "response_format"} {
@@ -1041,4 +1050,69 @@ func toolResultsOnly(m map[string]any) bool {
 		}
 	}
 	return true
+}
+
+// promptView is the request as the model reads it, for the digest: the same
+// keys, with each thinking block's "signature" left out. Confidential AI's
+// vLLM sets that signature to a fresh random value for every thinking block
+// it streams, and drops it again when the block comes back in the history,
+// before the chat template; nothing signs or verifies it. Kept in the digest,
+// it made every replay leave the record from its second step on, though the
+// model read the same prompt. The request sent is not changed.
+func promptView(body map[string]any) map[string]any {
+	msgs, ok := body["messages"].([]any)
+	if !ok {
+		return body
+	}
+	changed := false
+	out := make([]any, len(msgs))
+	for i, m := range msgs {
+		out[i] = m
+		mm, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		c, ok := mm["content"].([]any)
+		if !ok {
+			continue
+		}
+		var nc []any
+		for j, p := range c {
+			pm, ok := p.(map[string]any)
+			if !ok || pm["type"] != "thinking" {
+				continue
+			}
+			if _, has := pm["signature"]; !has {
+				continue
+			}
+			if nc == nil {
+				nc = append([]any(nil), c...)
+			}
+			cp := make(map[string]any, len(pm))
+			for k, v := range pm {
+				if k != "signature" {
+					cp[k] = v
+				}
+			}
+			nc[j] = cp
+		}
+		if nc != nil {
+			cm := make(map[string]any, len(mm))
+			for k, v := range mm {
+				cm[k] = v
+			}
+			cm["content"] = nc
+			out[i] = cm
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	v := make(map[string]any, len(body))
+	for k, val := range body {
+		v[k] = val
+	}
+	v["messages"] = out
+	return v
 }

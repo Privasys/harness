@@ -37,6 +37,9 @@ type promptPart struct {
 	Digest string
 	Shape  string   // role and block types, for a message
 	Blocks []string // a digest per content block, for a message
+	// Keys holds, per content block, a digest per key, so a difference can
+	// be named down to the key.
+	Keys []map[string]string
 }
 
 var promptParts = &promptPartsCache{parts: map[string][]promptPart{}}
@@ -103,6 +106,13 @@ func splitPrompt(body map[string]any) []promptPart {
 				if c, ok := mm["content"].([]any); ok {
 					for _, b := range c {
 						p.Blocks = append(p.Blocks, digestOf(b))
+						keys := map[string]string{}
+						if bm, ok := b.(map[string]any); ok {
+							for k, v := range bm {
+								keys[k] = digestOf(v)
+							}
+						}
+						p.Keys = append(p.Keys, keys)
 					}
 				}
 			}
@@ -152,6 +162,11 @@ func (c *promptPartsCache) explain(recorded string, got []promptPart) string {
 				for j := 0; j < len(p.Blocks) && j < len(w.Blocks); j++ {
 					if p.Blocks[j] != w.Blocks[j] {
 						where = fmt.Sprintf(", first at block %d", j)
+						if j < len(p.Keys) && j < len(w.Keys) {
+							if k := firstDifferingKey(w.Keys[j], p.Keys[j]); k != "" {
+								where += ", key " + k
+							}
+						}
 						break
 					}
 				}
@@ -168,4 +183,25 @@ func (c *promptPartsCache) explain(recorded string, got []promptPart) string {
 		return name + " is missing"
 	}
 	return "every part matches, so the difference is in a key the digest covers but the parts do not"
+}
+
+// firstDifferingKey names, in key order, the first key whose value differs
+// between two blocks, or that only one of them has.
+func firstDifferingKey(a, b map[string]string) string {
+	keys := make([]string, 0, len(a)+len(b))
+	seen := map[string]bool{}
+	for k := range a {
+		keys, seen[k] = append(keys, k), true
+	}
+	for k := range b {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	for _, k := range sortedStrings(keys) {
+		if a[k] != b[k] {
+			return k
+		}
+	}
+	return ""
 }

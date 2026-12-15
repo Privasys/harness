@@ -65,3 +65,42 @@ func TestPromptPartsExplainNamesTheMessage(t *testing.T) {
 		t.Fatal("an unknown record must say so")
 	}
 }
+
+func TestPromptPartsExplainNamesTheKey(t *testing.T) {
+	c := &promptPartsCache{parts: map[string][]promptPart{}}
+	mk := func(input string) map[string]any {
+		return map[string]any{"messages": []any{map[string]any{"role": "assistant", "content": []any{
+			map[string]any{"type": "tool_use", "id": "call_1", "name": "search", "input": map[string]any{"q": input}},
+		}}}}
+	}
+	c.remember("rec", splitPrompt(mk("a")))
+	got := c.explain("rec", splitPrompt(mk("b")))
+	if !strings.Contains(got, "first at block 0, key input") {
+		t.Fatalf("explain = %q", got)
+	}
+}
+
+// A thinking block's signature is random per block and never reaches the
+// model: it must not move the digest.
+func TestPromptView_IgnoresThinkingSignature(t *testing.T) {
+	mk := func(sig string) map[string]any {
+		return map[string]any{"model": "m", "messages": []any{
+			map[string]any{"role": "user", "content": "hi"},
+			map[string]any{"role": "assistant", "content": []any{
+				map[string]any{"type": "thinking", "thinking": "same", "signature": sig},
+			}},
+		}}
+	}
+	a, b := mk("0f1e"), mk("9a8b")
+	if promptDigest(promptView(a)) != promptDigest(promptView(b)) {
+		t.Fatal("the signature moved the digest")
+	}
+	if a["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)["signature"] != "0f1e" {
+		t.Fatal("the request itself must keep its signature")
+	}
+	c := mk("0f1e")
+	c["messages"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any)["thinking"] = "other"
+	if promptDigest(promptView(a)) == promptDigest(promptView(c)) {
+		t.Fatal("the thinking text must still count")
+	}
+}
