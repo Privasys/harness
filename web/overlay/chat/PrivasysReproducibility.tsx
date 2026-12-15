@@ -154,13 +154,23 @@ async function replayToolsOf(results: readonly ToolResultNode[]): Promise<Replay
     } catch {
       args = r.call.argsRaw
     }
+    const content = r.content
+      .filter(b => (b as { type?: string }).type === 'text')
+      .map(b => ({ type: 'text', text: (b as { text: string }).text }))
+    // An error result is what dsh made of the tool's own error: it throws on
+    // MCP isError and its tool pipeline words the result `Error: <text>`
+    // (core/tools toolErrorResult). Replayed as is, the shim's isError answer
+    // is worded again ("Error: Error: …", seen 2026-12-15) and the model
+    // reads another prompt from there on. The record keeps the tool's text.
+    const first = content[0]
+    if (r.isError && first !== undefined && first.text.startsWith('Error: ')) {
+      content[0] = { type: 'text', text: first.text.slice('Error: '.length) }
+    }
     out.push({
       server: m[1] as string,
       name: m[2] as string,
       args_digest: await sha256Hex(canonicalJson(args)),
-      content: r.content
-        .filter(b => (b as { type?: string }).type === 'text')
-        .map(b => ({ type: 'text', text: (b as { text: string }).text })),
+      content,
       ...(r.isError ? { is_error: true } : {}),
     })
   }
