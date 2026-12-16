@@ -198,7 +198,19 @@ async function run() {
         // back to the product page, which offers the sign-in. The gate this
         // page mounted is hidden by now, so a sign-in drawn in it would not
         // be seen; and a reload asks nothing of the phone.
-        frame.onSessionChange((s) => { if (!s || !s.token) location.reload(); });
+        // Another person signing in, in another tab, also starts again: this
+        // page's dsh (its workers, files and UI) belongs to the person who
+        // signed in here, and must never carry on over a channel bound to
+        // someone else's session.
+        const signedInAs = claimFromJwt(session.token, 'sub');
+        frame.onSessionChange((s) => {
+            if (!s || !s.token) { location.reload(); return; }
+            if (signedInAs && claimFromJwt(s.token, 'sub') !== signedInAs) location.reload();
+        });
+        // Sealed or nothing: dsh's traffic runs over this channel object, so it
+        // carries on only while the channel stays sealed. The SDK never
+        // downgrades a sealed channel in place; this is insurance.
+        channel.onState(() => { if (channel.transport !== 'sealed') location.reload(); });
         onAuthenticated();
     } catch (err) {
         const code = /** @type {any} */ (err)?.code;
