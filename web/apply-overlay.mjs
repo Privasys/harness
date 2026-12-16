@@ -629,27 +629,51 @@ edit('packages/util/bwrap/src/index.ts', [
 //
 //   Export failed: HTTP 403   ("sealed-transport-required")
 //
-// The fence is right and the client simply predates it. The controller already
-// takes an injectable fetcher for its tests, so hand it the sealed one when the
-// shell has installed it (window.__DSH_TRANSPORT__.fetch, see
-// web/privasys-shell.js) and fall back to global fetch off-platform, where
-// there is no sealed session and the raw path is correct.
-//
-// The archive still streams from the host and is saved by the browser download
-// manager exactly as upstream intends; only the carrier changes.
+// The fence is right and the client simply predates it. The controller takes
+// an injectable fetcher and save for its tests, and both have to change.
+// Upstream checks the route with a HEAD and then hands the same route to an
+// <a download> link. That link is the browser's own request, outside the sealed
+// channel, so the gateway refuses it as above. A HEAD on the sealed channel
+// also has no body to read on sealed wire v1, and the SDK failed on it ("S.body
+// is null"). So, when the shell has installed its carrier
+// (window.__DSH_TRANSPORT__.fetch, see web/privasys-shell.js), the check
+// fetches the archive itself with a GET and holds it as a Blob, and the save
+// hands that Blob to the browser's download manager through an object URL.
+// Off-platform there is no carrier, and upstream's raw path is used unchanged.
 edit('packages/session-query/session-log-export/src/client/index.ts', [
   [
     'session export via the sealed transport',
     `  const controller = new SessionLogDownloadController()`,
-    `  // Privasys: /api is sealed-transport only, and the browser's raw fetch is\n` +
-    `  // refused by the gateway (403 sealed-transport-required). Use the sealed\n` +
-    `  // carrier the shell installs; fall back to global fetch off-platform.\n` +
+    `  // Privasys: /api is sealed-transport only, so neither the browser's raw\n` +
+    `  // fetch nor an <a download> of the route reaches the host. Fetch the\n` +
+    `  // archive through the shell's sealed carrier and save it from memory;\n` +
+    `  // off-platform there is no carrier and upstream's path is used.\n` +
     `  const privasysTransport = (globalThis as { __DSH_TRANSPORT__?: { fetch?: typeof fetch } }).__DSH_TRANSPORT__\n` +
-    `  const controller = new SessionLogDownloadController(\n` +
-    `    privasysTransport?.fetch !== undefined\n` +
-    `      ? (input, init) => privasysTransport.fetch!(input, init)\n` +
-    `      : undefined,\n` +
-    `  )`,
+    `  const privasysFetch = privasysTransport?.fetch\n` +
+    `  const privasysArchives = new Map<string, Blob>()\n` +
+    `  const controller = privasysFetch === undefined\n` +
+    `    ? new SessionLogDownloadController()\n` +
+    `    : new SessionLogDownloadController(\n` +
+    `      async (input, init) => {\n` +
+    `        const key = String(input)\n` +
+    `        const response = await privasysFetch(input, { ...init, method: 'GET' })\n` +
+    `        if (!response.ok) return response\n` +
+    `        const archive = await response.blob()\n` +
+    `        if (init?.signal?.aborted !== true) privasysArchives.set(key, archive)\n` +
+    `        return new Response(null, { status: response.status })\n` +
+    `      },\n` +
+    `      (url, filename) => {\n` +
+    `        const archive = privasysArchives.get(url)\n` +
+    `        privasysArchives.delete(url)\n` +
+    `        if (archive === undefined) throw new Error('Export failed: the archive was not received')\n` +
+    `        const href = URL.createObjectURL(archive)\n` +
+    `        const anchor = document.createElement('a')\n` +
+    `        anchor.href = href\n` +
+    `        anchor.download = filename\n` +
+    `        anchor.click()\n` +
+    `        setTimeout(() => { URL.revokeObjectURL(href) }, 60_000)\n` +
+    `      },\n` +
+    `    )`,
   ],
 ])
 
