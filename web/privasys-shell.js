@@ -563,7 +563,15 @@ async function withRpcContentType(response) {
 }
 
 function installSealedTransport(channel) {
+    // Sealed or nothing, checked on every call and socket, not only on a
+    // state event: a channel whose transport changed in place sends nothing.
+    function requireSealed() {
+        if (channel.transport === 'sealed') return;
+        location.reload();
+        throw new Error('the harness channel is no longer sealed');
+    }
     async function sealedFetch(input, init) {
+        requireSealed();
         const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         const url = new URL(raw, location.origin);
         // dsh's hot-module-reload channel: an event stream the client opens at
@@ -620,7 +628,10 @@ function installSealedTransport(channel) {
     }
     function InterceptingWebSocket(url, protocols) {
         const path = sealedPath(url);
-        if (path !== null) return channel.webSocket(path, { messages: 'text' });
+        if (path !== null) {
+            requireSealed();
+            return channel.webSocket(path, { messages: 'text' });
+        }
         return new NativeWebSocket(url, protocols);
     }
     InterceptingWebSocket.prototype = NativeWebSocket.prototype;
