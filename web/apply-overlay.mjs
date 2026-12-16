@@ -841,6 +841,16 @@ edit('packages/deliverables/workspace-changes/src/index.ts', [
     `        })\n`,
   ],
 ])
+// dsh's own unit test of the git plumbing builds the runner directly, with no
+// sandbox in its context: it passes the argv through unchanged. Test only;
+// the image's runner is the one above.
+edit('packages/deliverables/workspace-changes/tests/git.spec.ts', [
+  [
+    'git plumbing test passes a pass-through confinement step',
+    `  return { ctx, git: new GitRunner(ctx.subprocess, await ctx.subprocess.resolveExecutable(executable).catch(() => executable), limits) }\n`,
+    `  return { ctx, git: new GitRunner(ctx.subprocess, await ctx.subprocess.resolveExecutable(executable).catch(() => executable), limits, async argv => argv) }\n`,
+  ],
+])
 
 // --- 2e2. session export must ride the sealed transport ---------------------
 // The Session log button downloads the session archive with the BROWSER's raw
