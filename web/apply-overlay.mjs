@@ -793,6 +793,54 @@ edit('packages/deliverables/workspace-changes/src/git.ts', [
     `      },\n`,
   ],
 ])
+// The environment cannot switch off everything a repository config can make
+// git run (filter drivers on add, textconv and external diff drivers, and
+// more), and whatever git runs from dsh's own process shares dsh's Landlock
+// domain, so it could read dsh's /proc environment, which holds the worker's
+// bearer. So the panel's git runs through the sandbox like any command: a
+// nested Landlock domain, which can neither ptrace nor read /proc of dsh (the
+// kernel refuses access to a less restricted domain), writing at most the
+// panel's private scratch directory (its object store and index; every other
+// call is read-only). No sandbox means git is not run at all: each of the
+// panel's git calls fails, and nothing runs unconfined.
+edit('packages/deliverables/workspace-changes/src/git.ts', [
+  [
+    'git runner takes a confinement step',
+    `    private readonly limits: GitLimits,\n  ) {}\n`,
+    `    private readonly limits: GitLimits,\n` +
+    `    // Privasys (overlay 2e4): wraps each git argv in the sandbox.\n` +
+    `    private readonly privasysConfine: (argv: string[], writableRoot: string | undefined, cwd: string, signal: AbortSignal) => Promise<string[]>,\n` +
+    `  ) {}\n`,
+  ],
+  [
+    'every git run is confined',
+    `    const handle = this.subprocess.spawn({\n      argv: [this.executable, ...args],\n`,
+    `    // Privasys (overlay 2e4): read-only, or writing the private scratch\n` +
+    `    // directory that holds the object store and index it was handed.\n` +
+    `    const privasysObjects = options.env?.GIT_OBJECT_DIRECTORY\n` +
+    `    const privasysArgv = await this.privasysConfine([this.executable, ...args],\n` +
+    `      privasysObjects === undefined ? undefined : resolve(privasysObjects, '..'), options.cwd, signal)\n` +
+    `    const handle = this.subprocess.spawn({\n      argv: privasysArgv,\n`,
+  ],
+])
+edit('packages/deliverables/workspace-changes/src/index.ts', [
+  [
+    'git runner built with the sandbox',
+    `      return new GitRunner(ctx.subprocess, executable, { timeoutMs: config.timeoutMs, outputMaxBytes: config.outputMaxBytes })\n`,
+    `      // Privasys (overlay 2e4): git runs confined, never in dsh's own domain.\n` +
+    `      return new GitRunner(ctx.subprocess, executable, { timeoutMs: config.timeoutMs, outputMaxBytes: config.outputMaxBytes },\n` +
+    `        async (argv, writableRoot, cwd, signal) => {\n` +
+    `          type PrivasysPolicy = { mode: 'read-only' | 'workspace-write', workspaceRoot: string }\n` +
+    `          const sandbox = (ctx as unknown as { get(name: string): unknown }).get('sandbox') as\n` +
+    `            { confine(argv: readonly string[], policy: PrivasysPolicy, signal?: AbortSignal): Promise<{ argv: string[] }> } | undefined\n` +
+    `          if (sandbox === undefined) throw new Error('workspace-changes: no sandbox to run git in; git is not run unconfined')\n` +
+    `          const policy: PrivasysPolicy = writableRoot === undefined\n` +
+    `            ? { mode: 'read-only', workspaceRoot: cwd }\n` +
+    `            : { mode: 'workspace-write', workspaceRoot: writableRoot }\n` +
+    `          return (await sandbox.confine(argv, policy, signal)).argv\n` +
+    `        })\n`,
+  ],
+])
 
 // --- 2e2. session export must ride the sealed transport ---------------------
 // The Session log button downloads the session archive with the BROWSER's raw

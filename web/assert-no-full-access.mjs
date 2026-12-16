@@ -59,6 +59,12 @@ if (dsh !== '-') {
   for (const k of ["GIT_CONFIG_GLOBAL: '/dev/null'", "GIT_CONFIG_NOSYSTEM: '1'", "GIT_CONFIG_KEY_0: 'core.fsmonitor'", "GIT_CONFIG_KEY_1: 'core.hooksPath'"]) {
     if (!git.includes(k)) problems.push(`workspace-changes git.ts: ${k} is missing`)
   }
+  // ...and it runs confined: every spawn takes the sandbox-wrapped argv, and
+  // the runner is built with the sandbox step.
+  if (!git.includes('argv: privasysArgv,') || git.includes('argv: [this.executable, ...args]')) problems.push('workspace-changes git.ts: git is spawned unconfined')
+  if ((git.match(/this\.subprocess\.spawn\(/g) ?? []).length !== 1) problems.push('workspace-changes git.ts: a second spawn site appeared; confine it too')
+  const changes = read('packages/deliverables/workspace-changes/src/index.ts')
+  if (!changes.includes("get('sandbox')") || !changes.includes('sandbox.confine(argv, policy, signal)')) problems.push('workspace-changes index.ts: the git runner is built without the sandbox')
 }
 
 if (problems.length > 0) {
