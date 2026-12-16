@@ -620,6 +620,27 @@ edit('packages/util/bwrap/src/index.ts', [
   ],
 ])
 
+// --- 2e3. Landlock: no partial confinement below ABI 3 ----------------------
+// The image confines agent commands with dsh's Landlock launcher (built in the
+// Dockerfile after this overlay; bwrap cannot start under the runtime's
+// container hardening). Upstream accepts any Landlock ABI and only reports an
+// older one as "partial". Below ABI 3 Landlock does not govern truncate(), and
+// below ABI 2 cross-directory rename and link, so a confined command could
+// still truncate a file outside its grant. Refuse instead: the launcher fails
+// closed exactly as on a kernel without Landlock, dsh then finds no usable
+// backend and refuses the command, and the boot smoke (entrypoint.sh) logs
+// FAIL. ABI 3 and above stay "partial" only for newer accesses (device ioctl).
+edit('native/system/packages/entry/src/main.c', [
+  [
+    'landlock-run: refuse ABI below 3',
+    `  *partial = abi < MAX_ABI;\n`,
+    `  /* Privasys: below ABI 3 truncate() (below 2, cross-directory rename and\n` +
+    `   * link) escapes the ruleset. Refuse rather than confine partly. */\n` +
+    `  if (abi < 3) return fail(NOT_ENFORCED_MESSAGE, "Landlock ABI below 3");\n` +
+    `  *partial = abi < MAX_ABI;\n`,
+  ],
+])
+
 // --- 2e2. session export must ride the sealed transport ---------------------
 // The Session log button downloads the session archive with the BROWSER's raw
 // fetch (SessionLogDownloadController defaults its fetcher to global fetch and

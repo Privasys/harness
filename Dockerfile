@@ -185,25 +185,6 @@ RUN corepack enable \
  && git -C /dsh checkout "${DSH_PIN}"
 WORKDIR /dsh
 RUN pnpm install --frozen-lockfile
-# dsh's command sandbox. Its bwrap backend needs an unprivileged user
-# namespace, which the runtime's container hardening (seccomp RuntimeDefault,
-# no unprivileged user namespaces) rightly refuses, so it cannot start. The
-# Landlock backend needs no namespace and no privilege: the launcher sets
-# no_new_privs, restricts itself (read everywhere, write only the workspace,
-# /tmp and /dev/null) and execs the command, which inherits the ruleset. The TD
-# kernel has Landlock active and the container's seccomp profile allows its
-# calls. dsh's release pipeline compiles the launcher into
-# @deepseek-ai/node-addon-system-linux-x64; a source build never does, which
-# left dsh with no backend at all. Build it here from the pinned source, with
-# the release's own flags (native/system/scripts/build.ts).
-RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
- && rm -rf /var/lib/apt/lists/* \
- && mkdir -p native/system/packages/linux-x64/bin \
- && musl-gcc -std=c11 -Os -Wall -Wextra -Werror -static -s \
-      -o native/system/packages/linux-x64/bin/landlock-run \
-      native/system/packages/entry/src/main.c \
- && test -x native/system/packages/linux-x64/bin/landlock-run \
- && { native/system/packages/linux-x64/bin/landlock-run --probe || echo "landlock probe failed on the build host (informational)"; }
 # Apply the Privasys web overlay (D8 extend-don't-fork patch queue): the sealed
 # transport carrier (privasys-api-client.ts), the gated boot (apps/web main.ts),
 # the auth + attestation shell and its assets, and the removal of the WebSocket
@@ -230,6 +211,26 @@ COPY app/profile.cordis.yml /app/profile.cordis.yml
 # mounted. A deployment with a connector adds its name here and its host below.
 ARG HARNESS_TOOLS="web_search web_reader drive mail calendar files meetings"
 RUN HARNESS_TOOLS="${HARNESS_TOOLS}" HARNESS_BRAND="${HARNESS_BRAND}" node /build/web/apply-overlay.mjs /dsh  && node -e 'const fs = require("fs"), p = "/app/profile.cordis.yml";       const t = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).title;       const s = fs.readFileSync(p, "utf8");       if (!s.includes("the Privasys Harness")) throw new Error("profile persona anchor moved");       fs.writeFileSync(p, s.split("the Privasys Harness").join("the " + t))' "/build/brands/${HARNESS_BRAND}/brand.json"
+# dsh's command sandbox. Its bwrap backend needs an unprivileged user
+# namespace, which the runtime's container hardening (seccomp RuntimeDefault,
+# no unprivileged user namespaces) rightly refuses, so it cannot start. The
+# Landlock backend needs no namespace and no privilege: the launcher sets
+# no_new_privs, restricts itself (read everywhere, write only the workspace,
+# /tmp and /dev/null) and execs the command, which inherits the ruleset. The TD
+# kernel has Landlock active and the container's seccomp profile allows its
+# calls. dsh's release pipeline compiles the launcher into
+# @deepseek-ai/node-addon-system-linux-x64; a source build never does, which
+# left dsh with no backend at all. Build it here from the pinned source, with
+# the release's own flags (native/system/scripts/build.ts), AFTER the overlay:
+# overlay 2e3 makes it refuse a kernel below Landlock ABI 3.
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p native/system/packages/linux-x64/bin \
+ && musl-gcc -std=c11 -Os -Wall -Wextra -Werror -static -s \
+      -o native/system/packages/linux-x64/bin/landlock-run \
+      native/system/packages/entry/src/main.c \
+ && test -x native/system/packages/linux-x64/bin/landlock-run \
+ && { native/system/packages/linux-x64/bin/landlock-run --probe || echo "landlock probe failed on the build host (informational)"; }
 # Build the frontend dist (dsh-web-app refuses to load without it) and
 # materialize the web profile so its plugin node_modules are baked into the
 # image — an enclave has no egress for a boot-time install, and the profile
