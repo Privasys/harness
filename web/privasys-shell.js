@@ -164,21 +164,13 @@ async function run() {
     useLandingStyles(null);
 
     // One container; the SDK's `page` presentation fills it with the ENTIRE
-    // branded surface when an interactive ceremony is needed. But during
-    // connect()'s silent restore AND the one-tap push re-approval (relay TTL
-    // expired -> wallet push, no browser interaction) the SDK paints nothing —
-    // a blank white page for as long as the approval takes. The SDK exposes no
-    // status events, so: keep a NON-BLOCKING connecting toast (pointer-events:
-    // none, top-centred — a real ceremony iframe underneath stays fully
-    // usable) until connect() settles, whatever the flow.
+    // branded surface when a ceremony is needed. Everything around the sealed
+    // channel is the SDK's own screens too (sdk 1.6.0): "Connecting securely"
+    // while it opens, the approval of an updated harness or platform (asked
+    // only after the person's tap), the wait on the phone, a busy or
+    // restarting enclave. The shell draws none of it.
     gate.replaceChildren();
     gate.classList.remove('pv-hidden');
-    const connecting = el('div', { class: 'pv-connecting' },
-        spinnerCard('Connecting…',
-            'Restoring your secure session. If your phone shows a Privasys ' +
-            'approval request, approve it there.'));
-    gate.appendChild(connecting);
-    const clearConnecting = () => { connecting.remove(); };
 
     ensureFrame();
 
@@ -193,7 +185,6 @@ async function run() {
         // User row. Presentation only: authorisation stays claim-blind.
         userDisplayName = claimFromJwt(session.token, 'name');
         const channel = await frame.app(CFG.appHost);
-        clearConnecting();
         if (channel.transport !== 'sealed') {
             showAuthFallback(
                 'Signed in, but the enclave returned no sealed session. The harness ' +
@@ -203,13 +194,12 @@ async function run() {
             return;
         }
         sealed = channel;
-        followSession(sealed);
         onAuthenticated();
     } catch (err) {
-        clearConnecting();
         const code = /** @type {any} */ (err)?.code;
         if (code === 'cancelled') {
-            // Closing the sign-in returns to the product page.
+            // Closing the sign-in, or "Not now" on the SDK's approval
+            // screen, returns to the product page.
             showLanding();
             return;
         }
@@ -623,43 +613,11 @@ function installSealedTransport(channel) {
     /** @type {any} */ (window).WebSocket = InterceptingWebSocket;
 }
 
-// The channel's health. The SDK recovers what it can on its own
-// (`reconnecting`), on the same channel object dsh holds. When it cannot go
-// on without the person (`signed-out`: the harness or the platform under it
-// changed, or the Privasys ID session ended) the SDK's reconnect card asks
-// for one click in the gate, which may put an approval on the phone. Never
-// automatically: that would send a wallet request to a phone nobody is
-// watching.
-let recovering = false;
-
-function followSession(channel) {
-    if (!channel || typeof channel.onState !== 'function') return;
-    channel.onState((state) => {
-        if (state !== 'signed-out' || recovering) return;
-        recovering = true;
-        gate.replaceChildren();
-        gate.classList.remove('pv-hidden');
-        frame.reconnectPrompt(CFG.appHost, { container: gate }).then(
-            (back) => {
-                // Only the same channel, still sealed, carries on: dsh's
-                // transport holds that object, and the harness refuses an
-                // unsealed one. Anything else starts again cleanly.
-                if (back !== sealed || back.transport !== 'sealed') {
-                    location.reload();
-                    return;
-                }
-                recovering = false;
-                hideGate();
-            },
-            (err) => {
-                recovering = false;
-                console.warn('[privasys-shell] reconnect failed:', String((err && err.message) || err));
-                // Closed, a different account or a refused approval: start again cleanly.
-                location.reload();
-            }
-        );
-    });
-}
+// The channel's health is the SDK's (sdk 1.6.0): a banner while it
+// reconnects on its own; when it cannot go on without the person (the harness
+// or the platform under it changed, the Privasys ID session ended), the
+// screen that explains why, which asks the wallet only after a tap and brings
+// back the same channel object dsh holds. The shell does nothing here.
 
 // The Secure Hardware Attestation and User (Sign out) controls live in dsh's
 // left sidebar foot (overlay/brand/PrivasysAttestation.tsx + PrivasysRows.tsx)
