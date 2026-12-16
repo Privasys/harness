@@ -422,6 +422,9 @@ func main() {
 	// Per-workspace Drive knowledge (knowledge.go): the same per-user
 	// document storage, a second file, enforced on the tool leg.
 	knowledge = newKnowledgeStore(tenantDocs, client, cfg.toolHosts["drive"])
+	// Files to and from the holder's Drive through Drive's own picker
+	// (drivepick.go): the shell opens it, the holder chooses there.
+	drivePick = newDrivePicker(client, cfg.toolHosts["drive"], broker)
 	// What the assistant calls each user (profile.go): a third file there.
 	profiles = newProfileStore(tenantDocs)
 	// Standing consent to per-call tool fees comes from that same document;
@@ -773,6 +776,9 @@ func serveIngress(cfg config, deps *attested.DepSet, store *policy.Store, stamp 
 	// workspace dialog over the sealed session.
 	if knowledge != nil {
 		registerKnowledgeAPI(mux, knowledge)
+	}
+	if drivePick != nil {
+		registerDrivePickAPI(mux, drivePick)
 	}
 	if profiles != nil {
 		registerProfileAPI(mux, profiles)
