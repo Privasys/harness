@@ -211,6 +211,10 @@ COPY app/profile.cordis.yml /app/profile.cordis.yml
 # mounted. A deployment with a connector adds its name here and its host below.
 ARG HARNESS_TOOLS="web_search web_reader drive mail calendar files meetings"
 RUN HARNESS_TOOLS="${HARNESS_TOOLS}" HARNESS_BRAND="${HARNESS_BRAND}" node /build/web/apply-overlay.mjs /dsh  && node -e 'const fs = require("fs"), p = "/app/profile.cordis.yml";       const t = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).title;       const s = fs.readFileSync(p, "utf8");       if (!s.includes("the Privasys Harness")) throw new Error("profile persona anchor moved");       fs.writeFileSync(p, s.split("the Privasys Harness").join("the " + t))' "/build/brands/${HARNESS_BRAND}/brand.json"
+# No full access (overlay 2e4): check the PATCHED tree and the bundle, so a new
+# upstream way to run or write outside the sandbox fails the build.
+COPY bundle/harness-bundle/cordis.patch.yml /build/harness-bundle.patch.yml
+RUN node /build/web/assert-no-full-access.mjs /dsh /build/harness-bundle.patch.yml
 # dsh's command sandbox. Its bwrap backend needs an unprivileged user
 # namespace, which the runtime's container hardening (seccomp RuntimeDefault,
 # no unprivileged user namespaces) rightly refuses, so it cannot start. The

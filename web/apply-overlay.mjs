@@ -641,6 +641,159 @@ edit('native/system/packages/entry/src/main.c', [
   ],
 ])
 
+// --- 2e4. no full access: nothing runs or writes outside the sandbox ----------
+// dsh's `danger-full-access` mode runs commands and file writes unconfined.
+// People will try to turn the agent against its holder through what it reads,
+// so this deployment has no unconfined mode at all, however it is reached:
+//   - the preset is not in the bundle's preset table (gen-bundle.mjs);
+//   - the model cannot ask for it: the escalation ladder stops at
+//     workspace-write, so `sandbox_permissions` never offers it and an
+//     approval can never grant it;
+//   - the policy resolver clamps it wherever it comes from (the deployment
+//     default, a session's `sandbox/mode` event, an approved override, a
+//     subagent's preset, a profile layer's `config`) to workspace-write, and
+//     the write path for a session's mode refuses it;
+//   - every executor that would run unconfined in that mode throws instead
+//     (bash, the agent terminal, the person's terminal, file writes, the PTC
+//     runtime), in case a policy reaches one without passing the resolver.
+// The worker process itself also runs under a Landlock ruleset of its own
+// (proxy workerconfine.go), which bounds what any of dsh's own spawns can do.
+// Every anchor below fails the build if upstream moves it, and CI greps the
+// patched tree for any remaining way in (.github/workflows/build.yml).
+const PRIVASYS_NO_FULL_ACCESS = 'Full access is not available in this deployment: commands and file changes always run inside the sandbox.'
+edit('packages/sandbox/sandbox/src/escalation.ts', [
+  [
+    'escalation ladder stops at workspace-write',
+    `  'read-only': ['workspace-write', 'danger-full-access'],\n  'workspace-write': ['danger-full-access'],\n`,
+    `  // Privasys: no escalation ever reaches danger-full-access (overlay 2e4).\n` +
+    `  'read-only': ['workspace-write'],\n  'workspace-write': [],\n`,
+  ],
+  [
+    'escalation targets without danger-full-access',
+    `export const ESCALATION_TARGETS: readonly SandboxMode[] = ['workspace-write', 'danger-full-access']`,
+    `export const ESCALATION_TARGETS: readonly SandboxMode[] = ['workspace-write']`,
+  ],
+])
+edit('packages/sandbox/sandbox-policy/src/index.ts', [
+  [
+    'resolver clamp helper',
+    `export { SANDBOX_MODES, setSandboxMode } from './session-mode.ts'\n`,
+    `export { SANDBOX_MODES, setSandboxMode } from './session-mode.ts'\n` +
+    `\n` +
+    `// Privasys: no unconfined mode in this deployment (overlay 2e4). Whatever\n` +
+    `// asks for danger-full-access resolves to workspace-write.\n` +
+    `function privasysConfined(mode: SandboxMode): SandboxMode {\n` +
+    `  return mode === 'danger-full-access' ? 'workspace-write' : mode\n` +
+    `}\n`,
+  ],
+  [
+    'resolver clamps the default mode',
+    `    this.defaultMode = config.mode as SandboxMode\n`,
+    `    this.defaultMode = privasysConfined(config.mode as SandboxMode)\n`,
+  ],
+  [
+    'resolver clamps every resolved mode',
+    `      mode: request.mode ?? (session === undefined ? undefined : this.overrideOf(session)) ?? this.defaultMode,\n`,
+    `      mode: privasysConfined(request.mode ?? (session === undefined ? undefined : this.overrideOf(session)) ?? this.defaultMode),\n`,
+  ],
+])
+edit('packages/sandbox/sandbox-policy/src/session-mode.ts', [
+  [
+    'a session cannot be switched to danger-full-access',
+    `export function setSandboxMode(session: Session, mode: SandboxMode): void {\n  session.append('sandbox/mode', { mode })\n}`,
+    `export function setSandboxMode(session: Session, mode: SandboxMode): void {\n` +
+    `  // Privasys (overlay 2e4): the switch is refused, and its message is what\n` +
+    `  // the permission control shows.\n` +
+    `  if (mode === 'danger-full-access') throw new Error(${JSON.stringify(PRIVASYS_NO_FULL_ACCESS)})\n` +
+    `  session.append('sandbox/mode', { mode })\n}`,
+  ],
+])
+edit('packages/shell/bash-sandbox/src/index.ts', [
+  [
+    'bash: danger-full-access throws instead of running unconfined',
+    `    if (mode === 'danger-full-access') {\n` +
+    `      return SandboxBashExecutor.decorateResult(\n` +
+    `        await super.execute(spec),\n` +
+    `        result => ({ ...result, sandbox: { mode, denied: false } }),\n` +
+    `      )\n` +
+    `    }\n`,
+    `    if (mode === 'danger-full-access') {\n` +
+    `      // Privasys (overlay 2e4): never run a command unconfined.\n` +
+    `      throw new Error(${JSON.stringify(PRIVASYS_NO_FULL_ACCESS)})\n` +
+    `    }\n`,
+  ],
+])
+edit('packages/terminal/terminal-bash/src/index.ts', [
+  [
+    'agent terminal: danger-full-access throws',
+    `  const argv = [config.shellPath, ...config.shellArgs]\n  if (policy.mode === 'danger-full-access') return argv\n`,
+    `  const argv = [config.shellPath, ...config.shellArgs]\n` +
+    `  // Privasys (overlay 2e4): never start a terminal unconfined.\n` +
+    `  if (policy.mode === 'danger-full-access') throw new TerminalError(${JSON.stringify(PRIVASYS_NO_FULL_ACCESS)}, 'NO_SANDBOX')\n`,
+  ],
+])
+edit('packages/api/terminal-controller/src/index.ts', [
+  [
+    "person's terminal: danger-full-access throws",
+    `    if (policy.mode === 'danger-full-access') return argv\n    const sandbox = agent.ctx.get('sandbox')\n`,
+    `    // Privasys (overlay 2e4): never start a terminal unconfined.\n` +
+    `    if (policy.mode === 'danger-full-access') throw new Error(${JSON.stringify(PRIVASYS_NO_FULL_ACCESS)})\n` +
+    `    const sandbox = agent.ctx.get('sandbox')\n`,
+  ],
+])
+edit('packages/fs/fs-sandbox/src/index.ts', [
+  [
+    'file writes: danger-full-access is refused, not unfenced',
+    `    if (mode === 'danger-full-access') return target\n    if (mode === 'read-only') {\n`,
+    `    // Privasys (overlay 2e4): never write outside the fence.\n` +
+    `    if (mode === 'danger-full-access') throw new FsError(${JSON.stringify(PRIVASYS_NO_FULL_ACCESS)}, 'FS_SANDBOX_DENIED')\n` +
+    `    if (mode === 'read-only') {\n`,
+  ],
+])
+edit('packages/ptc-runtime/ptc-runtime-node/src/worker.ts', [
+  [
+    'PTC runtime: danger-full-access throws',
+    `    this.confined = policy.mode === 'danger-full-access' ? undefined : await this.ctx.sandbox.confine(argv, { ...policy, mode: policy.mode }, this.controller.signal)\n`,
+    `    // Privasys (overlay 2e4): never start the program runtime unconfined.\n` +
+    `    if (policy.mode === 'danger-full-access') throw new Error(${JSON.stringify(PRIVASYS_NO_FULL_ACCESS)})\n` +
+    `    this.confined = await this.ctx.sandbox.confine(argv, { ...policy, mode: policy.mode }, this.controller.signal)\n`,
+  ],
+])
+// The worker's egress bearer (PRIVASYS_BEARER) names it to the proxy for the
+// model and tool legs. dsh reads it in its own process; no child needs it, and
+// a command holding it could call the model and the holder's connectors
+// directly, around dsh's approvals. The child environment drops credential-
+// shaped names, and BEARER was not one of them.
+edit('packages/subprocess/subprocess/src/index.ts', [
+  [
+    'child environment drops BEARER names too',
+    `export const SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i`,
+    `export const SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN|BEARER/i // Privasys: BEARER (overlay 2e4)`,
+  ],
+])
+// The changes panel runs git from dsh's own process, outside dsh's command
+// sandbox, in the workspace, which the agent writes. A repository config (or
+// $HOME/.gitconfig: HOME is the workspace) the agent planted could name a
+// command for git to run (core.fsmonitor, core.hooksPath). Ignore the global
+// and system files and force those two off from the environment, which
+// outranks the repository's own file. A filter driver named in the
+// repository's config still runs on `git add`; the worker's own Landlock
+// ruleset bounds it to that worker's roots, like any command.
+edit('packages/deliverables/workspace-changes/src/git.ts', [
+  [
+    'git: no global or system config, no fsmonitor, no hooks',
+    `      env: { GIT_CONFIG_COUNT: '0', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', ...options.env },\n`,
+    `      // Privasys (overlay 2e4): nothing the workspace wrote may make git run a command.\n` +
+    `      env: {\n` +
+    `        GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', ...options.env,\n` +
+    `        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',\n` +
+    `        GIT_CONFIG_COUNT: '2',\n` +
+    `        GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',\n` +
+    `        GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',\n` +
+    `      },\n`,
+  ],
+])
+
 // --- 2e2. session export must ride the sealed transport ---------------------
 // The Session log button downloads the session archive with the BROWSER's raw
 // fetch (SessionLogDownloadController defaults its fetcher to global fetch and

@@ -280,9 +280,8 @@
             approval: never
             name: Unattended run
             description: For an agent's unattended runs. Writes stay inside the workspace and no approval is ever asked, so a wider retry is refused at once.
-          danger-full-access:
-            sandbox: danger-full-access
-            approval: never
+          # Privasys: no full-access preset. Nothing in this deployment runs
+          # or writes outside the sandbox (web/apply-overlay.mjs 2e4).
 
 
     - id: shell-env

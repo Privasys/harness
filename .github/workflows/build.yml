@@ -40,6 +40,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+      # No full access (web/apply-overlay.mjs 2e4): the bundle must carry no
+      # full-access preset. The image build checks the patched dsh tree too.
+      - name: No full access in the bundle
+        run: node web/assert-no-full-access.mjs - bundle/harness-bundle/cordis.patch.yml
       # The dsh monorepo build (pnpm install + build) plus the multi-stage
       # image is large; reclaim the runner's preinstalled toolchains first.
       - name: Free disk space

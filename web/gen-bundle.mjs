@@ -110,8 +110,19 @@ for (const b of kept) {
     // Which tools the run has is the `routine` AGENT preset's business
     // (web/apply-overlay.mjs); this row only sets the two knobs a
     // permission preset carries.
+    //
+    // Privasys: and the upstream full-access preset is REPLACED, not kept:
+    // nothing in this deployment runs or writes outside the sandbox
+    // (web/apply-overlay.mjs 2e4). Its key line and every deeper-indented
+    // line after it go.
     const anchor = b.lines.findIndex(l => /^\s+danger-full-access:$/.test(l))
     if (anchor < 0) throw new Error('permission row has no danger-full-access preset; merge the routine preset by hand')
+    const depth = /^(\s*)/.exec(b.lines[anchor])[1].length
+    let end = anchor + 1
+    while (end < b.lines.length && /^(\s*)\S/.test(b.lines[end]) && /^(\s*)/.exec(b.lines[end])[1].length > depth) end++
+    b.lines.splice(anchor, end - anchor,
+      '          # Privasys: no full-access preset. Nothing in this deployment runs',
+      '          # or writes outside the sandbox (web/apply-overlay.mjs 2e4).')
     b.lines.splice(anchor, 0,
       '          # Privasys: an unattended run of one of the holder\x27s agents. It',
       '          # writes only inside its workspace and nobody answers an approval,',
