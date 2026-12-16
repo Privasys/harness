@@ -147,8 +147,12 @@ type WorkerManager struct {
 	// reminderWakes holds, per subject, the timer that starts a reaped
 	// holder's worker again before their next reminder (reminders.go).
 	reminderWakes map[string]*time.Timer
-	nextPort      int
-	nextUID       int
+	// holderLocks serialises, per subject, every open and close of the
+	// holder's folder (holders.go): the runtime closes per subject, not per
+	// open, so a retry's probe must never interleave with a start or a stop.
+	holderLocks map[string]*sync.Mutex
+	nextPort    int
+	nextUID     int
 }
 
 func newWorkerManager(cfg config, broker *capability.Broker, client *http.Client) *WorkerManager {
@@ -336,9 +340,12 @@ func (m *WorkerManager) start(w *Worker) {
 		// drops the record, and open it again, which loads the key from the
 		// runtime's wrapped copy.
 		log.Printf("[workers] %s: holder folder open without its key; closing and opening it again", w.Key)
+		hl := m.holderLock(w.Subject)
+		hl.Lock()
 		if _, cerr := m.holders.CloseHolderFolder(w.Subject); cerr != nil {
 			log.Printf("[workers] %s: holder folder close: %v", w.Key, cerr)
 		}
+		hl.Unlock()
 		w.holder = false
 		w.Dir = filepath.Join(envOr("HARNESS_USERS_DIR", "/var/tmp/privasys-users"), w.Key)
 		w.Workspace = filepath.Join(w.Dir, "workspace")

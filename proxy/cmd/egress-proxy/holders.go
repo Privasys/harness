@@ -4,12 +4,14 @@
 package main
 
 import (
+	"errors"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Privasys/attested-harness/proxy/internal/capability"
@@ -47,6 +49,9 @@ func (m *WorkerManager) openHolderFolder(w *Worker) {
 	if m.holders == nil || w.Subject == systemSubject {
 		return
 	}
+	hl := m.holderLock(w.Subject)
+	hl.Lock()
+	defer hl.Unlock()
 	hf, err := m.holders.OpenHolderFolder(w.Subject, w.UID)
 	if err != nil {
 		log.Printf("[workers] %s: holder folder: %v (running on the scratch)", w.Key, err)
@@ -118,10 +123,11 @@ func refuseWhileLocked(w http.ResponseWriter, sub string) bool {
 var holderRetryDelays = []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute}
 
 // retryHolderFolder tries the open again in the background while w is still
-// the subject's worker and still on the scratch. The first definite answer
-// restarts the worker so its normal start handles it: an open folder becomes
-// its roots (the probe's open is closed first, so the start opens it under
-// its own record), and an ask or a refusal is surfaced as at any start. A
+// the subject's worker and still on the scratch. Each attempt is a probe that
+// closes any folder it opened before it lets go of the subject's lock, so no
+// probe's open outlives it, whoever owns the subject next. The first definite
+// answer restarts the worker so its normal start handles it: an open folder
+// becomes its roots, and an ask or a refusal is surfaced as at any start. A
 // runtime saying it has no holder folders ends the retries.
 func (m *WorkerManager) retryHolderFolder(w *Worker) {
 	if m.holders == nil {
@@ -129,49 +135,107 @@ func (m *WorkerManager) retryHolderFolder(w *Worker) {
 	}
 	go func() {
 		still := func() bool { return m.Get(w.Subject) == w && w.HolderState() == "unavailable" }
-		hf := retryHolderOpen(func() (*capability.HolderFolder, error) {
-			return m.holders.OpenHolderFolder(w.Subject, w.UID)
-		}, still, holderRetryDelays, time.Sleep, func(err error) {
-			log.Printf("[workers] %s: holder folder retry: %v (still on the scratch)", w.Key, err)
-		})
-		if hf == nil || !still() {
-			return
-		}
-		if hf.Status == "open" {
-			if _, err := m.holders.CloseHolderFolder(w.Subject); err != nil {
-				log.Printf("[workers] %s: holder folder retry: closing the probe's open: %v", w.Key, err)
-			}
-		}
-		log.Printf("[workers] %s: holder folder answered %q on retry: the worker restarts on it", w.Key, hf.Status)
-		m.Stop(w)
-		m.Ensure(w.Subject)
+		runHolderRetry(func() (*capability.HolderFolder, error) { return m.probeHolderFolder(w, still) },
+			still, holderRetryDelays, time.Sleep,
+			func(err error) {
+				log.Printf("[workers] %s: holder folder retry: %v (still on the scratch)", w.Key, err)
+			},
+			func(hf *capability.HolderFolder) {
+				log.Printf("[workers] %s: holder folder answered %q on retry: the worker restarts on it", w.Key, hf.Status)
+				m.Stop(w)
+				m.Ensure(w.Subject)
+			})
 	}()
 }
 
-// retryHolderOpen calls open after each delay while still holds, and returns
-// the first answer that is not an error and not "unavailable", or nil.
-func retryHolderOpen(open func() (*capability.HolderFolder, error), still func() bool,
-	delays []time.Duration, sleep func(time.Duration), logErr func(error)) *capability.HolderFolder {
+// errProbeStale is a probe that, once it held the subject's lock, found w no
+// longer the subject's scratch worker, and so asked nothing.
+var errProbeStale = errors.New("holder folder probe: the worker changed")
+
+// probeHolderFolder asks the runtime to open w's folder and, if it opens,
+// closes it again, all under the subject's lock: a start's open or a stop's
+// close for the subject can never fall between the two (the runtime closes
+// per subject, not per open).
+func (m *WorkerManager) probeHolderFolder(w *Worker, still func() bool) (*capability.HolderFolder, error) {
+	return probeHolder(m.holderLock(w.Subject), still,
+		func() (*capability.HolderFolder, error) { return m.holders.OpenHolderFolder(w.Subject, w.UID) },
+		func() error { _, err := m.holders.CloseHolderFolder(w.Subject); return err },
+		func(format string, args ...any) {
+			log.Printf("[workers] %s: "+format, append([]any{w.Key}, args...)...)
+		})
+}
+
+func probeHolder(lock sync.Locker, still func() bool, open func() (*capability.HolderFolder, error),
+	closeFn func() error, logf func(string, ...any)) (*capability.HolderFolder, error) {
+	lock.Lock()
+	defer lock.Unlock()
+	if !still() {
+		return nil, errProbeStale
+	}
+	hf, err := open()
+	if err != nil || hf.Status != "open" {
+		return hf, err
+	}
+	// Always closed, whatever happens next: a probe's open is nobody's.
+	for i := 1; i <= 3; i++ {
+		cerr := closeFn()
+		if cerr == nil {
+			return hf, nil
+		}
+		logf("holder folder retry: closing the probe's open (attempt %d): %v", i, cerr)
+		if i < 3 {
+			time.Sleep(time.Second)
+		}
+	}
+	logf("holder folder retry: the probe's open could not be closed; it stays open until the next close for this holder")
+	return hf, nil
+}
+
+// runHolderRetry probes after each delay while still holds, and hands the
+// first definite answer (not an error, not "unavailable") to restart, and
+// only if still holds after the probe.
+func runHolderRetry(probe func() (*capability.HolderFolder, error), still func() bool,
+	delays []time.Duration, sleep func(time.Duration), logErr func(error), restart func(*capability.HolderFolder)) {
 	for _, d := range delays {
 		sleep(d)
 		if !still() {
-			return nil
+			return
 		}
-		hf, err := open()
+		hf, err := probe()
+		if errors.Is(err, errProbeStale) {
+			return
+		}
 		if err != nil {
 			logErr(err)
-			if strings.Contains(err.Error(), "could not be unwrapped") {
-				// Definite: the restarted worker shows it as "locked".
-				return &capability.HolderFolder{Status: "locked"}
+			if !strings.Contains(err.Error(), "could not be unwrapped") {
+				continue
 			}
-			continue
+			// Definite: the restarted worker shows it as "locked".
+			hf = &capability.HolderFolder{Status: "locked"}
 		}
 		if hf.Status == "unavailable" {
-			return nil
+			return
 		}
-		return hf
+		if still() {
+			restart(hf)
+		}
+		return
 	}
-	return nil
+}
+
+// holderLock is the subject's lock over its holder folder's opens and closes.
+func (m *WorkerManager) holderLock(sub string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.holderLocks == nil {
+		m.holderLocks = map[string]*sync.Mutex{}
+	}
+	l := m.holderLocks[sub]
+	if l == nil {
+		l = &sync.Mutex{}
+		m.holderLocks[sub] = l
+	}
+	return l
 }
 
 func (w *Worker) setHolderState(state string) {
@@ -192,6 +256,9 @@ func (m *WorkerManager) closeHolderFolder(w *Worker) {
 	if m.holders == nil || !w.holder {
 		return
 	}
+	hl := m.holderLock(w.Subject)
+	hl.Lock()
+	defer hl.Unlock()
 	busy, err := m.holders.CloseHolderFolder(w.Subject)
 	switch {
 	case err != nil:
