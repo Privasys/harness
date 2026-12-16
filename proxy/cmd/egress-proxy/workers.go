@@ -131,6 +131,7 @@ type WorkerManager struct {
 	driveHost string
 	appID     string
 	useUIDs   bool
+	mode      workerMode
 	idle      time.Duration
 
 	// OnChange, when set, is told the subject whose worker just became ready
@@ -162,14 +163,21 @@ func newWorkerManager(cfg config, broker *capability.Broker, client *http.Client
 			idle = d
 		}
 	}
-	useUIDs := os.Getenv("HARNESS_WORKER_UIDS") != "0" && os.Getuid() == 0
-	if _, err := exec.LookPath("setpriv"); err != nil {
-		useUIDs = false
+	// How workers are started, and whether they may start at all
+	// (workerconfine.go). On the platform a worker that cannot be confined is
+	// never started bare.
+	mode := decideWorkerMode(os.Getenv, readCapEff, exec.LookPath, os.Getuid)
+	if mode.fatal != "" {
+		log.Fatalf("[workers] FATAL: %s", mode.fatal)
 	}
+	if mode.refused != "" {
+		log.Printf("[workers] REFUSED: %s; no worker will start until this is fixed", mode.refused)
+	}
+	useUIDs := mode.useUIDs
 	return &WorkerManager{
 		cfg: cfg, broker: broker, client: client,
 		driveHost: cfg.toolHosts["drive"], appID: os.Getenv("HARNESS_APP_ID"),
-		useUIDs: useUIDs, idle: idle,
+		useUIDs: useUIDs, mode: mode, idle: idle,
 		bySub: map[string]*Worker{}, byToken: map[string]*Worker{}, byUID: map[int]*Worker{},
 		cooldown: map[string]time.Time{},
 		nextPort: workerBasePort, nextUID: workerBaseUID,
@@ -747,7 +755,7 @@ fi`
 	// The same launch as the worker's own (workerArgv), so a launcher that
 	// cannot confine this worker stops it here, with the launcher's message.
 	argv, err := workerArgv(w, []string{"sh", "-c", script, "preflight", w.Home, w.Workspace, w.Sessions, confined},
-		envOr("HARNESS_LANDLOCK_RUN", defaultLandlockRun), m.useUIDs)
+		envOr("HARNESS_LANDLOCK_RUN", defaultLandlockRun), m.mode)
 	if err != nil {
 		return err
 	}
@@ -771,7 +779,7 @@ func (m *WorkerManager) command(w *Worker) (*exec.Cmd, error) {
 	if h := os.Getenv("HARNESS_PUBLIC_HOST"); h != "" {
 		args = append(args, "--trusted-host", h)
 	}
-	argv, err := workerArgv(w, append([]string{"node"}, args...), envOr("HARNESS_LANDLOCK_RUN", defaultLandlockRun), m.useUIDs)
+	argv, err := workerArgv(w, append([]string{"node"}, args...), envOr("HARNESS_LANDLOCK_RUN", defaultLandlockRun), m.mode)
 	if err != nil {
 		return nil, err
 	}
