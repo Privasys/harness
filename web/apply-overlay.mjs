@@ -852,6 +852,63 @@ edit('packages/deliverables/workspace-changes/tests/git.spec.ts', [
   ],
 ])
 
+// --- 2e5. files to and from the holder's Drive, through Drive's picker ------
+// Two controls in dsh's own chrome, never in anything the agent renders: Save
+// to Drive in a previewed file's toolbar, and From Drive in the composer's Add
+// menu next to File. Both only call the shell (window.__PRIVASYS_DRIVE_PICK__,
+// web/privasys-shell.js), which opens Drive's picker on the click, checks the
+// answer, and hands the pick to the proxy (proxy/cmd/egress-proxy/drivepick.go).
+// No pick, and no grant id, ever passes through dsh.
+put('packages/client/ui-sidebar-documentpreview/src/client/PrivasysSaveToDrive.tsx', 'overlay/drive/PrivasysSaveToDrive.tsx')
+edit('packages/client/ui-sidebar-documentpreview/src/client/index.ts', [
+  [
+    'document preview: save to Drive import',
+    `import { TextTitle } from './TextTitle.tsx'\n`,
+    `import { TextTitle } from './TextTitle.tsx'\n` +
+      `import { PrivasysSaveToDrive } from './PrivasysSaveToDrive.tsx'\n`,
+  ],
+  [
+    'document preview: save to Drive in the toolbar',
+    `  )), 'ui-sidebar-documentpreview: text body')\n`,
+    `  )), 'ui-sidebar-documentpreview: text body')\n` +
+      `  // Privasys (overlay 2e5): Save to Drive, among the file's toolbar actions.\n` +
+      `  ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document.actions', () => ctx.slots.register({\n` +
+      `    name: 'sidebar.right.tab.document.actions', id: 'privasys-save-to-drive',\n` +
+      `  }, PrivasysSaveToDrive)), 'privasys: save to Drive')\n`,
+  ],
+])
+edit('packages/client/ui-conversation/src/client/apply.ts', [
+  [
+    'composer: From Drive icon import',
+    `import { IconPaperclipOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'\n`,
+    `import { IconDownloadOutlineRegular, IconPaperclipOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'\n`,
+  ],
+  [
+    'composer: From Drive beside File',
+    `    }), 'ui-conversation: File action')\n`,
+    `    }), 'ui-conversation: File action')\n` +
+      `    // Privasys (overlay 2e5): copy files picked in the holder's Drive into\n` +
+      `    // this session's workspace. The shell opens Drive's picker on this click.\n` +
+      `    type PrivasysDrivePick = { open(sessionId: string): Promise<unknown> }\n` +
+      `    const privasysDrivePick = (): PrivasysDrivePick | undefined =>\n` +
+      `      (globalThis as { __PRIVASYS_DRIVE_PICK__?: PrivasysDrivePick }).__PRIVASYS_DRIVE_PICK__\n` +
+      `    scope.effect(() => commands.register({\n` +
+      `      name: 'drive',\n` +
+      `      label: () => 'From Drive',\n` +
+      `      icon: IconDownloadOutlineRegular,\n` +
+      `      available: () => privasysDrivePick() !== undefined,\n` +
+      `      ui: { kind: 'action', run: (session) => { void privasysDrivePick()?.open(session.sessionId).catch(() => undefined) } },\n` +
+      `    }), 'privasys: From Drive action')\n`,
+  ],
+])
+edit('packages/client/ui-commands/src/client/presentation.ts', [
+  [
+    'commands: From Drive in the Add section',
+    `  add: ['file', 'goal', 'plan', 'feedback'],\n`,
+    `  add: ['file', 'drive', 'goal', 'plan', 'feedback'],\n`,
+  ],
+])
+
 // --- 2e2. session export must ride the sealed transport ---------------------
 // The Session log button downloads the session archive with the BROWSER's raw
 // fetch (SessionLogDownloadController defaults its fetcher to global fetch and

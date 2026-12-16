@@ -609,6 +609,9 @@ function installSealedTransport(channel) {
     // like any other call; channel.fetch reads a Blob or stream body in full.
     /** @type {any} */ (window).__DSH_FILE_UPLOAD__ = { fetch: sealedFetch };
 
+    // Files to and from the holder's Drive, through Drive's own picker.
+    installDrivePick(sealedFetch);
+
     // Event downlink: route ONLY the mux socket and the harness's own event
     // sockets over the channel. A socket is the one carrier the relay does
     // not serialise, so a push that must wait for the wallet never sits in
@@ -639,6 +642,166 @@ function installSealedTransport(channel) {
         InterceptingWebSocket[k] = NativeWebSocket[k];
     }
     /** @type {any} */ (window).WebSocket = InterceptingWebSocket;
+}
+
+// --- Drive picker -------------------------------------------------------------
+// window.__PRIVASYS_DRIVE_PICK__ = { open(sessionId), save(path) }, called by
+// two controls in dsh's own chrome (overlay 2e5), never by anything the agent
+// renders. Each call opens Drive's picker in a top-level popup on the click
+// itself, where the holder chooses (Drive draws the choice and the confirm),
+// and accepts exactly one answer: from that popup, from Drive's origin, with
+// this click's nonce. The pick's grant ids go from that answer straight to the
+// proxy over the sealed session (proxy/cmd/egress-proxy/drivepick.go); they
+// are not logged, not stored, and never handed to dsh.
+const DRIVE_PICK_TYPE = 'privasys-drive-pick';
+const DRIVE_PICK_DEADLINE_MS = 15 * 60 * 1000;
+
+function installDrivePick(sealedFetch) {
+    /** @type {Promise<any> | null} */
+    let config = null;
+    function loadConfig() {
+        if (config === null) {
+            config = sealedFetch('/privasys/drive/pick/config')
+                .then((r) => (r.ok ? r.json() : { available: false }))
+                .catch(() => { config = null; return { available: false }; });
+        }
+        return config;
+    }
+    void loadConfig();
+
+    function randomNonce() {
+        const b = new Uint8Array(32);
+        crypto.getRandomValues(b);
+        return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    }
+
+    // Opens the popup synchronously (the click is the gesture), then points it
+    // at Drive once the coordinates are known, and waits for its one answer.
+    function pick(mode, name) {
+        const popup = window.open('about:blank', '_blank', 'popup,width=760,height=680');
+        if (!popup) return Promise.reject(new Error('The browser blocked the Drive window. Allow pop-ups for this site and try again.'));
+        const nonce = randomNonce();
+        return loadConfig().then((cfg) => {
+            if (!cfg || !cfg.available || typeof cfg.drive_origin !== 'string' || typeof cfg.app_id !== 'string') {
+                try { popup.close(); } catch { /* already closed */ }
+                throw new Error('Drive is not available in this harness.');
+            }
+            const driveOrigin = new URL(cfg.drive_origin).origin;
+            const url = new URL('/pick', driveOrigin);
+            url.searchParams.set('mode', mode);
+            url.searchParams.set('app', cfg.app_id);
+            url.searchParams.set('nonce', nonce);
+            if (mode === 'save' && name) url.searchParams.set('name', name);
+            popup.location.replace(url.href);
+            return new Promise((resolve, reject) => {
+                let settled = false;
+                const finish = (fn, value) => {
+                    if (settled) return;
+                    settled = true;
+                    window.removeEventListener('message', onMessage);
+                    clearInterval(watch);
+                    clearTimeout(deadline);
+                    try { popup.close(); } catch { /* already closed */ }
+                    fn(value);
+                };
+                function onMessage(event) {
+                    if (event.source !== popup || event.origin !== driveOrigin) return;
+                    const d = event.data;
+                    if (!d || d.type !== DRIVE_PICK_TYPE || d.nonce !== nonce) return;
+                    if (d.mode !== mode || d.app_id !== cfg.app_id) {
+                        finish(reject, new Error('Drive answered for another request.'));
+                        return;
+                    }
+                    if (d.cancelled) { finish(resolve, null); return; }
+                    finish(resolve, Array.isArray(d.items) ? d.items : []);
+                }
+                window.addEventListener('message', onMessage);
+                const watch = setInterval(() => { if (popup.closed) finish(resolve, null); }, 1000);
+                const deadline = setTimeout(() => finish(reject, new Error('The Drive window timed out.')), DRIVE_PICK_DEADLINE_MS);
+            });
+        });
+    }
+
+    // Only the fields the proxy needs, so nothing else from the answer travels.
+    function pickItem(it) {
+        return {
+            grant_id: String(it.grant_id || ''),
+            tenant_id: String(it.tenant_id || ''),
+            node_id: String(it.node_id || ''),
+            name: String(it.name || ''),
+            expires_unix: Number(it.expires_unix || 0),
+        };
+    }
+
+    async function post(path, body) {
+        const r = await sealedFetch(path, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        let out = {};
+        try { out = await r.json(); } catch { /* status alone */ }
+        if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);
+        return out;
+    }
+
+    async function open(sessionId) {
+        try {
+            const items = await pick('open');
+            if (items === null) return null;
+            if (items.length === 0) return null;
+            const out = await post('/privasys/drive/pick/open', {
+                session_id: typeof sessionId === 'string' ? sessionId : '',
+                items: items.map(pickItem),
+            });
+            const saved = Array.isArray(out.saved) ? out.saved : [];
+            const errors = Array.isArray(out.errors) ? out.errors : [];
+            if (saved.length > 0) {
+                driveNotice(`${saved.length === 1 ? `${saved[0].name} was` : `${saved.length} files were`} copied into the workspace, in "From Drive".`);
+            }
+            if (errors.length > 0) driveNotice(`${errors[0].name}: ${errors[0].error}`, true);
+            return { copied: saved.map((s) => s.name) };
+        } catch (e) {
+            driveNotice(e instanceof Error ? e.message : 'Adding from Drive failed.', true);
+            throw e;
+        }
+    }
+
+    async function save(path) {
+        try {
+            const name = String(path || '').split('/').pop() || '';
+            const items = await pick('save', name);
+            if (items === null || items.length === 0) return null;
+            const out = await post('/privasys/drive/pick/save', { path, item: pickItem(items[0]) });
+            driveNotice(`Saved to Drive as ${out.name || name}.`);
+            return { name: out.name || name };
+        } catch (e) {
+            driveNotice(e instanceof Error ? e.message : 'Saving to Drive failed.', true);
+            throw e;
+        }
+    }
+
+    /** @type {any} */ (window).__PRIVASYS_DRIVE_PICK__ = Object.freeze({ open, save });
+}
+
+// A short notice in the shell's own layer, as text only.
+let driveNoticeTimer = 0;
+function driveNotice(text, isError) {
+    let box = document.getElementById('privasys-drive-notice');
+    if (!box) {
+        box = document.createElement('div');
+        box.id = 'privasys-drive-notice';
+        box.setAttribute('role', 'status');
+        box.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2147483000;'
+            + 'max-width:min(560px,90vw);padding:10px 14px;border-radius:10px;font:14px/1.4 system-ui,sans-serif;'
+            + 'box-shadow:0 4px 18px rgba(0,0,0,.18);background:#fff;color:#1f2329;border:1px solid #e3e5e8';
+        document.body.appendChild(box);
+    }
+    box.textContent = String(text);
+    box.style.borderColor = isError ? '#e5484d' : '#e3e5e8';
+    box.hidden = false;
+    clearTimeout(driveNoticeTimer);
+    driveNoticeTimer = window.setTimeout(() => { box.hidden = true; }, 7000);
 }
 
 // The channel's health is the SDK's (sdk 1.6.0): a banner while it
