@@ -299,7 +299,12 @@ FROM node:24-bookworm-slim
 # egress for a boot-time registry fetch.
 RUN corepack enable && corepack prepare pnpm@11.7.0 --activate \
  && apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl bubblewrap poppler-utils && rm -rf /var/lib/apt/lists/*
+      ca-certificates curl bubblewrap poppler-utils \
+      python3 python3-openpyxl python3-docx python3-pypdf && rm -rf /var/lib/apt/lists/*
+# python3 and the libraries the office skill names (openpyxl, python-docx,
+# pypdf), from Debian's signed archive: the skill expects a Python, and
+# without one the agent rewrote a spreadsheet edit by hand in Node, at the
+# cost of most of a turn. python-pptx has no bookworm package and is left out.
 # poppler-utils gives the agent pdftotext and pdfinfo: dsh's read tool takes
 # UTF-8 text only, so a PDF dropped in the composer could not be read at all
 # (the agent looked for python3, pdftotext and strings, and found none).
