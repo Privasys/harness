@@ -443,6 +443,10 @@ func main() {
 	// process-wide syncer above then serves only the legacy single-user
 	// layout, where the entrypoint runs one dsh for whoever signs in.
 	var mgr *WorkerManager
+	if !workersEnabled() && runsOnPlatform() {
+		// The entrypoint refuses this too; the proxy does not rely on it.
+		log.Fatalf("[workers] FATAL: HARNESS_WORKERS=%q (one dsh, unconfined) is refused on the platform", os.Getenv("HARNESS_WORKERS"))
+	}
 	if workersEnabled() {
 		mgr = newWorkerManager(cfg, broker, client)
 		workerOf = mgr.Get

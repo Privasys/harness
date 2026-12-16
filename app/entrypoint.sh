@@ -241,9 +241,16 @@ DSH_PORT=3080
 # One dsh per signed-in user (WS5). With HARNESS_WORKERS=1 the proxy
 # supervises dsh itself: a worker per subject with its own uid, home,
 # session root and bearer, plus a system worker for the public shell. The
-# legacy single-user layout (this script exec'ing one dsh) stays reachable
-# with HARNESS_WORKERS=0 for a deployment that must roll back.
+# legacy single-user layout (this script exec'ing one dsh, as root, with no
+# per-user uid and no whole-worker Landlock) is for a laptop only: on the
+# platform it is refused, since one unconfined dsh is exactly what the
+# workers' confinement removes. A deployment that must roll back redeploys
+# the previous image, attested and approved like any version.
 export HARNESS_WORKERS="${HARNESS_WORKERS:-1}"
+if [[ "$HARNESS_WORKERS" != "1" && ( -n "${PRIVASYS_MANAGER_URL:-}" || -n "${PRIVASYS_CONTAINER_TOKEN:-}" ) ]]; then
+  echo "[harness] FATAL: HARNESS_WORKERS=${HARNESS_WORKERS} (one dsh as root, unconfined) is refused on the platform"
+  exit 1
+fi
 if [[ "$HARNESS_WORKERS" == "1" ]]; then
   echo "[harness] per-user scratch under $HARNESS_USERS_DIR ($(stat -f -c %T "$HARNESS_USERS_DIR")), skills from $HARNESS_SEED_SKILLS"
 fi

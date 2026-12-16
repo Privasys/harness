@@ -52,7 +52,7 @@ type workerMode struct {
 // HARNESS_WORKER_UIDS=0 turns them off.
 func decideWorkerMode(getenv func(string) string, capEff func() (uint64, error),
 	lookPath func(string) (string, error), getuid func() int) workerMode {
-	platform := getenv("PRIVASYS_MANAGER_URL") != "" || getenv("PRIVASYS_CONTAINER_TOKEN") != ""
+	platform := platformEnv(getenv)
 	_, setprivErr := lookPath("setpriv")
 	if !platform {
 		return workerMode{useUIDs: getenv("HARNESS_WORKER_UIDS") != "0" && getuid() == 0 && setprivErr == nil}
@@ -186,3 +186,13 @@ func workerWritable(w *Worker) []string {
 	}
 	return out
 }
+
+// platformEnv reports whether the runtime handed this container its manager
+// coordinates: the harness then runs on the platform, where a worker is
+// never started unconfined.
+func platformEnv(getenv func(string) string) bool {
+	return getenv("PRIVASYS_MANAGER_URL") != "" || getenv("PRIVASYS_CONTAINER_TOKEN") != ""
+}
+
+// runsOnPlatform is platformEnv for this process.
+func runsOnPlatform() bool { return platformEnv(os.Getenv) }
