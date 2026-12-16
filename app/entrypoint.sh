@@ -311,34 +311,51 @@ export no_proxy="${NO_PROXY}"
 # smoke passed throughout, because it never runs a command and never leaves
 # the enclave except to Confidential AI.
 #
-# 1. Sandbox. dsh probes bwrap FUNCTIONALLY with the profile in
-#    packages/sandbox/sandbox-local/src/profiles.ts, and reports only "no
-#    sandbox backend is usable on this host" when it fails — naming neither the
-#    rung nor the cause. This container is uid 0 WITHOUT CAP_SYS_ADMIN and its
-#    /proc is masked, so the stock profile cannot create a namespace and cannot
-#    mount procfs; overlay 2e1 patches it to --unshare-user with no PID
-#    namespace and no --proc. Run the patched profile here so a regression
-#    (an overlay rebase, a runtime capability change) is named at boot instead
-#    of surfacing as a failed tool call in front of a user.
+# 1. Sandbox. dsh probes its backends FUNCTIONALLY and reports only "no
+#    sandbox backend is usable on this host" when all fail, naming neither the
+#    rung nor the cause. The runtime's container hardening refuses the user
+#    namespace bwrap needs, so the image carries no bwrap and dsh confines
+#    every command with Landlock (the launcher built in the dsh stage). Prove
+#    here, with dsh's own rule shape (read everywhere, write only the
+#    workspace, /tmp and /dev/null), that a write inside the workspace works
+#    and a write outside it is REFUSED, so a regression (a kernel without
+#    Landlock, a seccomp change, a missing launcher) is named at boot instead
+#    of surfacing as a failed tool call, or as an unconfined one.
 # 2. Egress. The shell reaches the network only through the forward proxy
 #    (HTTP_PROXY, policed by HARNESS_EGRESS_MODE). Prove a real request
 #    completes end to end, against our own site rather than a third party.
 {
   set +e
-  if command -v bwrap >/dev/null 2>&1; then
-    bwrap --unshare-user --ro-bind / / --dev /dev --die-with-parent -- true >/dev/null 2>&1
-    RO=$?
-    bwrap --unshare-user --ro-bind / / --dev /dev --die-with-parent --tmpfs /tmp \
-      --bind "$WORKSPACE_ROOT" "$WORKSPACE_ROOT" -- true >/dev/null 2>&1
-    RW=$?
-    if [[ $RO -eq 0 && $RW -eq 0 ]]; then
-      echo "[harness] shell smoke PASS: bwrap sandbox usable (read-only + workspace-write)"
+  LL=/dsh/native/system/packages/linux-x64/bin/landlock-run
+  if [[ -x "$LL" ]]; then
+    PROBE=$("$LL" --probe 2>&1); PR=$?
+    LLDIR=$(mktemp -d "${WORKSPACE_ROOT}/.landlock-smoke.XXXXXX" 2>/dev/null)
+    # A path outside the grant that IS writable unconfined, so a refusal can
+    # only be Landlock's.
+    OUTOK=no; LLOUT=""
+    for cand in /dev/shm /run /var/tmp /root /; do
+      case "$cand/" in /tmp/*|"$WORKSPACE_ROOT"/*) continue ;; esac
+      LLOUT="${cand%/}/.landlock-smoke-out.$$"
+      if : > "$LLOUT" 2>/dev/null; then OUTOK=yes; rm -f "$LLOUT"; break; fi
+    done
+    "$LL" --ro / --rw /dev/null --rw /tmp --rw "$WORKSPACE_ROOT" -- \
+      sh -c "echo ok > '${LLDIR}/in'" >/dev/null 2>&1
+    IN=$?
+    "$LL" --ro / --rw /dev/null --rw /tmp --rw "$WORKSPACE_ROOT" -- \
+      sh -c "echo bad > '${LLOUT}'" >/dev/null 2>&1
+    OUT=$?
+    [[ -e "$LLOUT" ]] && OUT=0
+    rm -rf "$LLDIR" "$LLOUT"
+    if [[ $OUTOK != yes ]]; then
+      echo "[harness] shell smoke INCONCLUSIVE: no writable path outside the grant, so the outside-write check proves nothing (probe=${PR}: ${PROBE//$'\n'/ })"
+    elif [[ $PR -eq 0 && $IN -eq 0 && $OUT -ne 0 ]]; then
+      echo "[harness] shell smoke PASS: Landlock confines commands (workspace write OK, write outside refused; ${PROBE//$'\n'/ })"
     else
-      echo "[harness] shell smoke FAIL: bwrap read-only=${RO} workspace-write=${RW}" \
-        "— the Bash tool will refuse every call (uid=$(id -u) CapEff=$(awk '/CapEff/{print $2}' /proc/self/status 2>/dev/null))"
+      echo "[harness] shell smoke FAIL: Landlock probe=${PR} (${PROBE//$'\n'/ }) workspace-write=${IN} outside-write-refused=$([[ $OUT -ne 0 ]] && echo yes || echo NO)" \
+        "— the Bash tool will refuse every call"
     fi
   else
-    echo "[harness] shell smoke FAIL: bwrap MISSING — the Bash tool will refuse every call"
+    echo "[harness] shell smoke FAIL: the Landlock launcher is MISSING — the Bash tool will refuse every call"
   fi
   case "${HARNESS_EGRESS_MODE:-}" in
     open|allowlist)

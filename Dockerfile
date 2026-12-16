@@ -185,6 +185,25 @@ RUN corepack enable \
  && git -C /dsh checkout "${DSH_PIN}"
 WORKDIR /dsh
 RUN pnpm install --frozen-lockfile
+# dsh's command sandbox. Its bwrap backend needs an unprivileged user
+# namespace, which the runtime's container hardening (seccomp RuntimeDefault,
+# no unprivileged user namespaces) rightly refuses, so it cannot start. The
+# Landlock backend needs no namespace and no privilege: the launcher sets
+# no_new_privs, restricts itself (read everywhere, write only the workspace,
+# /tmp and /dev/null) and execs the command, which inherits the ruleset. The TD
+# kernel has Landlock active and the container's seccomp profile allows its
+# calls. dsh's release pipeline compiles the launcher into
+# @deepseek-ai/node-addon-system-linux-x64; a source build never does, which
+# left dsh with no backend at all. Build it here from the pinned source, with
+# the release's own flags (native/system/scripts/build.ts).
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p native/system/packages/linux-x64/bin \
+ && musl-gcc -std=c11 -Os -Wall -Wextra -Werror -static -s \
+      -o native/system/packages/linux-x64/bin/landlock-run \
+      native/system/packages/entry/src/main.c \
+ && test -x native/system/packages/linux-x64/bin/landlock-run \
+ && { native/system/packages/linux-x64/bin/landlock-run --probe || echo "landlock probe failed on the build host (informational)"; }
 # Apply the Privasys web overlay (D8 extend-don't-fork patch queue): the sealed
 # transport carrier (privasys-api-client.ts), the gated boot (apps/web main.ts),
 # the auth + attestation shell and its assets, and the removal of the WebSocket
@@ -299,7 +318,7 @@ FROM node:24-bookworm-slim
 # egress for a boot-time registry fetch.
 RUN corepack enable && corepack prepare pnpm@11.7.0 --activate \
  && apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl bubblewrap poppler-utils \
+      ca-certificates curl poppler-utils \
       python3 python3-openpyxl python3-docx python3-pypdf && rm -rf /var/lib/apt/lists/*
 # python3 and the libraries the office skill names (openpyxl, python-docx,
 # pypdf), from Debian's signed archive: the skill expects a Python, and
@@ -308,15 +327,15 @@ RUN corepack enable && corepack prepare pnpm@11.7.0 --activate \
 # poppler-utils gives the agent pdftotext and pdfinfo: dsh's read tool takes
 # UTF-8 text only, so a PDF dropped in the composer could not be read at all
 # (the agent looked for python3, pdftotext and strings, and found none).
-# bubblewrap is dsh's sandbox backend on Linux. Without it dsh refuses to run
-# ANY shell command — "sandbox mode workspace-write is requested but no sandbox
-# backend is usable on this host; refusing to run the command unconfined" —
-# which is what the agent hit on every Bash tool call. dsh's sandbox vocabulary
-# is deliberately file-effects-only (packages/sandbox/sandbox: "Network and
-# process visibility are outside this vocabulary"), so bwrap confines the
-# filesystem and our forward proxy governs the network. Note the profile passes
-# --unshare-pid but NOT --unshare-net, by design: we interpose on egress rather
-# than removing it (see proxy/forward.go).
+# No bubblewrap: it needs a user namespace, which the runtime's container
+# hardening refuses, so it could never start here. dsh confines every command
+# with Landlock instead (the launcher built in the dsh stage, checked at boot
+# by entrypoint.sh). Without a usable backend dsh refuses to run ANY shell
+# command ("no sandbox backend is usable on this host; refusing to run the
+# command unconfined"). dsh's sandbox vocabulary is deliberately
+# file-effects-only (packages/sandbox/sandbox: "Network and process visibility
+# are outside this vocabulary"): Landlock confines the filesystem and our
+# forward proxy governs the network.
 COPY --from=dsh-builder /dsh /dsh
 COPY --from=dsh-builder /dsh-home /dsh-home
 COPY --from=proxy-builder /egress-proxy /usr/local/bin/egress-proxy
