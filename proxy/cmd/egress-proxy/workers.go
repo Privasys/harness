@@ -731,15 +731,27 @@ func (m *WorkerManager) preflight(w *Worker) error {
 	script := `test -r "$1/profiles/web/package.json" || { echo "profile unreadable: $1/profiles/web/package.json"; exit 1; }
 test -w "$2" || { echo "workspace not writable: $2"; exit 1; }
 test -w "$3" || { echo "session root not writable: $3"; exit 1; }
-test -w "$1" || { echo "home not writable: $1"; exit 1; }`
-	args := []string{"sh", "-c", script, "preflight", w.Home, w.Workspace, w.Sessions}
-	var cmd *exec.Cmd
-	if w.UID != 0 {
-		full := append([]string{"--reuid=" + strconv.Itoa(w.UID), "--regid=" + strconv.Itoa(w.UID), "--clear-groups", "--"}, args...)
-		cmd = exec.Command("setpriv", full...)
-	} else {
-		cmd = exec.Command(args[0], args[1:]...)
+test -w "$1" || { echo "home not writable: $1"; exit 1; }
+: > "$2/.privasys-preflight" 2>/dev/null || { echo "workspace refuses a write: $2"; exit 1; }
+rm -f "$2/.privasys-preflight"
+if [ "$4" = 1 ]; then
+  # /var/tmp is world-writable, so only the worker's Landlock ruleset can
+  # refuse this write; a worker that could make it is not confined.
+  f=/var/tmp/.privasys-confine-$$
+  if ( : > "$f" ) 2>/dev/null; then rm -f "$f"; echo "not confined: a write outside the worker's roots succeeded"; exit 1; fi
+fi`
+	confined := "0"
+	if m.useUIDs {
+		confined = "1"
 	}
+	// The same launch as the worker's own (workerArgv), so a launcher that
+	// cannot confine this worker stops it here, with the launcher's message.
+	argv, err := workerArgv(w, []string{"sh", "-c", script, "preflight", w.Home, w.Workspace, w.Sessions, confined},
+		envOr("HARNESS_LANDLOCK_RUN", defaultLandlockRun), m.useUIDs)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s (%v)", strings.TrimSpace(string(out)), err)
@@ -759,13 +771,11 @@ func (m *WorkerManager) command(w *Worker) (*exec.Cmd, error) {
 	if h := os.Getenv("HARNESS_PUBLIC_HOST"); h != "" {
 		args = append(args, "--trusted-host", h)
 	}
-	var cmd *exec.Cmd
-	if w.UID != 0 {
-		full := append([]string{"--reuid=" + strconv.Itoa(w.UID), "--regid=" + strconv.Itoa(w.UID), "--clear-groups", "--", "node"}, args...)
-		cmd = exec.Command("setpriv", full...)
-	} else {
-		cmd = exec.Command("node", args...)
+	argv, err := workerArgv(w, append([]string{"node"}, args...), envOr("HARNESS_LANDLOCK_RUN", defaultLandlockRun), m.useUIDs)
+	if err != nil {
+		return nil, err
 	}
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = w.Workspace
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
