@@ -507,6 +507,54 @@ const MUX_PATH = '/api/remote.mux';
 // The proxy's own sealed event sockets (capability_api.go): /privasys/*/events.
 const HARNESS_EVENTS_PREFIX = '/privasys/';
 
+// Sealed wire v1 carries the app's status but none of its headers: the SDK
+// hands the page the envelope's own content-type
+// (application/privasys-sealed+cbor or ...-sealed-stream+cbor). dsh picks the
+// parser of an /api RPC answer by its content-type, and answers carrying bytes
+// (workspaceFiles.readBytes: the file preview) are multipart/form-data, so the
+// page parsed the multipart body as JSON and failed ("JSON.parse: unexpected
+// non-digit"). On v1 only, an RPC answer that opens with a multipart boundary
+// line is given back its multipart content-type with that boundary; any other
+// is given no content-type rather than the envelope's. Sealed wire v2 seals the
+// app's own headers, so an answer on v2 never carries the envelope's type and
+// passes through untouched: this retires itself once the runtime offers v2.
+const SEALED_ENVELOPE_TYPE = 'application/privasys-sealed';
+const MULTIPART_BOUNDARY = /^[0-9A-Za-z'()+_,\-./:=? ]{0,69}[0-9A-Za-z'()+_,\-./:=?]$/;
+
+/** The boundary named by a multipart body's opening line, or null. */
+function multipartBoundary(head) {
+    if (head.length < 4 || head[0] !== 0x2d || head[1] !== 0x2d) return null;
+    const end = head.indexOf(0x0d, 2);
+    if (end < 3 || end > 72 || head[end + 1] !== 0x0a) return null;
+    const boundary = new TextDecoder().decode(head.subarray(2, end));
+    return MULTIPART_BOUNDARY.test(boundary) ? boundary : null;
+}
+
+async function withRpcContentType(response) {
+    const type = response.headers.get('content-type') || '';
+    if (!type.startsWith(SEALED_ENVELOPE_TYPE) || response.body === null) return response;
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    const head = first.done ? new Uint8Array(0) : first.value;
+    const headers = new Headers(response.headers);
+    headers.delete('content-type');
+    const boundary = multipartBoundary(head);
+    if (boundary !== null) headers.set('content-type', `multipart/form-data; boundary="${boundary}"`);
+    const body = new ReadableStream({
+        start(controller) {
+            if (head.length > 0) controller.enqueue(head);
+            if (first.done) controller.close();
+        },
+        async pull(controller) {
+            const next = await reader.read();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+        },
+        cancel(reason) { return reader.cancel(reason); },
+    });
+    return new Response(body, { status: response.status, statusText: response.statusText, headers });
+}
+
 function installSealedTransport(channel) {
     async function sealedFetch(input, init) {
         const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -521,7 +569,10 @@ function installSealedTransport(channel) {
         // timeout 0: no deadline of the SDK's own (60 s by default). Some
         // calls rightly wait longer (an upload, a request held for the
         // wallet), and dsh aborts its own through init.signal, as before.
-        return channel.fetch(url.pathname + url.search, { ...init, timeout: 0 });
+        const response = await channel.fetch(url.pathname + url.search, { ...init, timeout: 0 });
+        const method = (init && init.method ? init.method : 'GET').toUpperCase();
+        if (method === 'POST' && url.pathname.startsWith('/api/')) return withRpcContentType(response);
+        return response;
     }
     // ownsHost: dsh gates its privileged surface (writable Settings, the
     // Models/provider directory, native-open capabilities) on "is the browser
