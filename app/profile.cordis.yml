@@ -32,11 +32,17 @@
     # /model/v1/messages through the proxy's verbatim path forward.
     thinking: enabled
     reasoningEffort: low
+    # Confidential AI serves Qwen4 with a 262144-token window and passes
+    # max_tokens through; vLLM clamps it to what the window has left. dsh
+    # reserves maxTokens out of contextWindow before it compacts, so the cap is
+    # a trade: 65536 leaves about 196k for the conversation, and a full reply
+    # (about 18 ms a token) takes about 20 minutes. 8192 cut long turns short,
+    # thinking included.
     models:
       - id: qwen4-35b-a3b-fp8
         name: Qwen4 35B (Privasys attested)
-        contextWindow: 131072
-        maxTokens: 8192
+        contextWindow: 262144
+        maxTokens: 65536
 - id: agent-default-model
   name: "@deepseek-ai/dsh-agent-default-model"
   config:

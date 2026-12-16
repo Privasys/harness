@@ -121,7 +121,19 @@ func envOr(k, d string) string {
 // transport does the whole trust dance; this function only rewrites the
 // target. r's headers are the ones the model route chose (modelHeaders).
 func forwardModel(w http.ResponseWriter, r *http.Request, client *http.Client, host, path, sub string) {
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, "https://"+host+path, r.Body)
+	// A reply streams for as long as the model writes: a long one (tens of
+	// thousands of output tokens) takes many minutes, which the client's
+	// 5-minute deadline over the WHOLE exchange cut short. The model leg
+	// instead allows modelLegIdle before the answer starts and between two
+	// reads of it, with no limit on the total; dsh's own abort still ends it
+	// at once through r's context.
+	modelClient := *client
+	modelClient.Timeout = 0
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	idle := time.AfterFunc(modelLegIdle, cancel)
+	defer idle.Stop()
+	req, err := http.NewRequestWithContext(ctx, r.Method, "https://"+host+path, r.Body)
 	if err != nil {
 		http.Error(w, fmt.Sprintf(`{"error":"egress-proxy: build request: %v"}`, err), http.StatusBadGateway)
 		return
@@ -140,7 +152,7 @@ func forwardModel(w http.ResponseWriter, r *http.Request, client *http.Client, h
 	req.Header.Del("Accept-Encoding")
 	req.Host = host
 	injectReproOptIn(req)
-	resp, err := client.Do(req)
+	resp, err := modelClient.Do(req)
 	if err != nil {
 		// Attestation refusals land here: surface the exact verdict to the
 		// plugin so the session log records WHY the leg was refused — AND log
@@ -187,6 +199,7 @@ func forwardModel(w http.ResponseWriter, r *http.Request, client *http.Client, h
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		body = newReproScanBody(resp.Body, modelCallOf(r))
 	}
+	body = idleReset{ReadCloser: body, idle: idle}
 	for k, vs := range resp.Header {
 		if rewritten && (k == "Content-Length" || k == "Content-Type") {
 			continue // the body served is not the one upstream described
@@ -215,6 +228,25 @@ func forwardModel(w http.ResponseWriter, r *http.Request, client *http.Client, h
 		}
 	}
 	io.Copy(w, body)
+}
+
+// modelLegIdle is how long the model leg waits for the answer to start, and
+// then for each next piece of it, before it gives up on the callee.
+var modelLegIdle = 5 * time.Minute
+
+// idleReset restarts the model leg's idle timer whenever a read returns
+// bytes, so a reply that keeps streaming is never cut, however long.
+type idleReset struct {
+	io.ReadCloser
+	idle *time.Timer
+}
+
+func (b idleReset) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.idle.Reset(modelLegIdle)
+	}
+	return n, err
 }
 
 // registerEgress mounts what a dsh worker may reach through this proxy.
