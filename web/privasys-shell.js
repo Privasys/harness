@@ -194,6 +194,11 @@ async function run() {
             return;
         }
         sealed = channel;
+        // The Privasys ID session ended (signed out in another tab, expired):
+        // back to the product page, which offers the sign-in. The gate this
+        // page mounted is hidden by now, so a sign-in drawn in it would not
+        // be seen; and a reload asks nothing of the phone.
+        frame.onSessionChange((s) => { if (!s || !s.token) location.reload(); });
         onAuthenticated();
     } catch (err) {
         const code = /** @type {any} */ (err)?.code;
