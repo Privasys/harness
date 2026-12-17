@@ -28,7 +28,12 @@ func str(s string) *string { return &s }
 func TestProfileIsKeptInTheUsersFolderAndHandedToTheirWorker(t *testing.T) {
 	docs := profileDocs{}
 	ps := newProfileStore(docs)
-	w := &Worker{Subject: "alice", Dir: t.TempDir()}
+	users := t.TempDir()
+	t.Setenv("HARNESS_USERS_DIR", users)
+	w := &Worker{Subject: "alice", Dir: filepath.Join(users, "0123456789abcdef")}
+	if err := os.MkdirAll(w.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	prev := workerOf
 	workerOf = func(sub string) *Worker {
 		if sub == "alice" {

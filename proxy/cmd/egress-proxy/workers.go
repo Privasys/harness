@@ -582,7 +582,7 @@ func (m *WorkerManager) prepare(w *Worker) error {
 		}
 	}
 	for _, d := range []string{w.Dir, filepath.Dir(w.Sessions), w.Sessions, w.Workspace, w.Home, w.Skills} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
+		if err := mkdirWorker(d, 0o700); err != nil {
 			return err
 		}
 	}
@@ -599,7 +599,7 @@ func (m *WorkerManager) prepare(w *Worker) error {
 	// The home-level patch sits between the profile and the deployment patch
 	// and nothing in this deployment writes it; one found there is removed
 	// rather than composed (profilelayer.go).
-	if err := os.Remove(filepath.Join(w.Home, "cordis.patch.yml")); err == nil {
+	if removed, err := removeWorkerFile(filepath.Join(w.Home, "cordis.patch.yml")); err == nil && removed {
 		log.Printf("[workers] %s: removed a home-level profile patch; this deployment composes none", w.Key)
 	}
 	patch := fmt.Sprintf("- id: webserver\n  name: \"@deepseek-ai/dsh-host-webserver\"\n  config:\n    host: \"127.0.0.1\"\n    port: %d\n"+
@@ -630,7 +630,7 @@ func (m *WorkerManager) prepare(w *Worker) error {
 			log.Printf("[profile] %.8s…: worker copy: %v", w.Subject, err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(w.Dir, "worker.cordis.yml"), []byte(patch), 0o600); err != nil {
+	if err := writeWorkerFile(filepath.Join(w.Dir, "worker.cordis.yml"), []byte(patch), 0o600, 0); err != nil {
 		return err
 	}
 	if w.UID != 0 {
@@ -711,31 +711,47 @@ func connectorLabel(name string) string {
 // module-fallback links keep pointing into the installation), keeping each
 // profile's user layer from the previous copy.
 func refreshProfiles(src, dst string) error {
-	if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(dst) // the first WS5 layout linked the shared tree
+	// Through the parent of the worker's roots (workerroot.go): the profiles
+	// sit in the worker's own home, which it could have filled with links.
+	p, err := openWorkerPath(dst, true)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	if fi, err := p.root.Lstat(p.rel); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		_ = p.root.Remove(p.rel) // the first WS5 layout linked the shared tree
 	}
 	userLayers := map[string][]byte{}
-	if entries, err := os.ReadDir(dst); err == nil {
+	if entries, err := fs.ReadDir(p.root.FS(), p.rel); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() || e.Name() == "node_modules" {
 				continue
 			}
-			if raw, err := os.ReadFile(filepath.Join(dst, e.Name(), "cordis.patch.yml")); err == nil {
+			layer := p.rel + "/" + e.Name() + "/cordis.patch.yml"
+			if fi, err := p.root.Lstat(layer); err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			if raw, err := p.root.ReadFile(layer); err == nil {
 				userLayers[e.Name()] = raw
 			}
 		}
 	}
-	if err := os.RemoveAll(dst); err != nil {
+	if err := p.root.RemoveAll(p.rel); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dst, 0o700); err != nil {
+	if err := p.root.MkdirAll(p.rel, 0o700); err != nil {
 		return err
 	}
-	// The copy runs in this process, never in a cp child: the proxy holds
-	// dac_override as a FILE capability, which an exec'd cp does not inherit,
-	// and the worker's home is 0700 under the worker's uid (2026-12-17, every
-	// restart after the first refused with EACCES).
-	if err := copyTree(src, dst); err != nil {
+	sub, err := p.root.OpenRoot(p.rel)
+	if err != nil {
+		return err
+	}
+	defer sub.Close()
+	// The copy runs in this process, never in a cp child: an exec'd cp does
+	// not inherit this process's file capabilities, and the worker's home is
+	// 0700 under the worker's uid (2026-12-17, every restart after the first
+	// refused with EACCES).
+	if err := copyTreeRoot(src, sub); err != nil {
 		return fmt.Errorf("copy %s: %w", src, err)
 	}
 	var offered map[string]bool
@@ -758,7 +774,7 @@ func refreshProfiles(src, dst string) error {
 		if kept == nil {
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(dst, name, "cordis.patch.yml"), kept, 0o600); err != nil {
+		if err := sub.WriteFile(name+"/cordis.patch.yml", kept, 0o600); err != nil {
 			return err
 		}
 	}
@@ -776,13 +792,18 @@ func copyTree(src, dst string) error {
 		return err
 	}
 	defer root.Close()
+	return copyTreeRoot(src, root)
+}
+
+// copyTreeRoot is copyTree into an open root.
+func copyTreeRoot(src string, root *os.Root) error {
 	type stamp struct {
 		rel  string
 		mode fs.FileMode
 		mod  time.Time
 	}
 	var dirs []stamp
-	err = filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -853,23 +874,6 @@ func copyFileInto(root *os.Root, path, rel string, info fs.FileInfo) error {
 		return err
 	}
 	return root.Chtimes(rel, info.ModTime(), info.ModTime())
-}
-
-// chownTree hands a tree to the worker's uid. The first failure is returned
-// rather than swallowed: a chown the runtime refuses is a layout problem the
-// operator must see, not something dsh should discover as EACCES.
-func chownTree(root string, uid int) error {
-	var first error
-	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		if err := os.Lchown(path, uid, uid); err != nil && first == nil {
-			first = fmt.Errorf("chown %s to %d: %w", path, uid, err)
-		}
-		return nil
-	})
-	return first
 }
 
 // preflight proves, AS the worker's uid, that dsh will be able to read its
@@ -1078,7 +1082,7 @@ func (m *WorkerManager) Stop(w *Worker) {
 // volume. Only ever called after Flush said their Drive holds everything.
 func (w *Worker) wipeScratch() {
 	for _, d := range []string{w.Workspace, w.Home} {
-		if err := os.RemoveAll(d); err != nil {
+		if err := removeAllWorker(d); err != nil {
 			log.Printf("[workers] %s: wiping %s: %v", w.Key, filepath.Base(d), err)
 		}
 	}

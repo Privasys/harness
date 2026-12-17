@@ -24,7 +24,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -179,15 +178,9 @@ var workerOf = func(string) *Worker { return nil }
 // writeWorkerProfile puts the profile where the worker's agent reads it,
 // owned by the worker's user.
 func writeWorkerProfile(w *Worker, d profileDoc) error {
-	path := filepath.Join(w.Dir, workerProfileFile)
 	raw, _ := json.Marshal(d)
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		return err
-	}
-	if w.UID != 0 {
-		return os.Chown(path, w.UID, w.UID)
-	}
-	return nil
+	// Through the parent of the worker's roots (workerroot.go).
+	return writeWorkerFile(filepath.Join(w.Dir, workerProfileFile), raw, 0o600, w.UID)
 }
 
 // profilePatch composes the profile plugin for a worker, naming the file

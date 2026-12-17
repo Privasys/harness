@@ -88,7 +88,9 @@ func TestUserLayerShapes(t *testing.T) {
 // refreshProfiles restores each profile's user layer through the filter, so a
 // planted row does not come back at the next worker start.
 func TestRefreshProfilesFiltersTheKeptLayer(t *testing.T) {
-	src, dst := t.TempDir(), t.TempDir()
+	src, users := t.TempDir(), t.TempDir()
+	t.Setenv("HARNESS_USERS_DIR", users)
+	dst := filepath.Join(users, "0123456789abcdef", "dsh-home", "profiles")
 	if err := os.MkdirAll(filepath.Join(src, "web"), 0o755); err != nil {
 		t.Fatal(err)
 	}
