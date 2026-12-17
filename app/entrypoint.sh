@@ -261,6 +261,71 @@ SMOKE_TOKEN=""
 if [[ -z "${HARNESS_SKIP_BOOT_SMOKE:-}" ]]; then
   SMOKE_TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
 fi
+# --- direct sockets: proved before anything starts that could serve ---------
+# Run first, before the worker launcher and the proxy exist, so nothing is
+# listening or able to start a worker while this is unproven.
+{
+  set +e
+  # 3. Direct sockets. Under the runtime's proxy-only egress a worker uid's
+  #    own sockets must not leave the container: a TCP connect and a DNS query
+  #    to 1.1.1.1, over IPv4 and IPv6, as the public shell's worker uid, with
+  #    no_new_privs and no capabilities. Only outcomes are printed. A socket
+  #    that reaches out is a FAIL where proxy-only is expected
+  #    (HARNESS_EGRESS_EXPECT=proxy-only), and otherwise informational: the
+  #    runtime does not tell this container which egress mode it enforces.
+  EGRESS_PROBED=1
+  WS=$(setpriv --reuid=10000 --regid=10000 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- \
+    python3 -I -c '
+import errno, socket
+query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x08privasys\x03org\x00\x00\x01\x00\x01"
+def code(e):
+    return "timeout" if isinstance(e, TimeoutError) else errno.errorcode.get(e.errno, str(e.errno))
+res, reached = {}, False
+for fam, host, v in ((socket.AF_INET, "1.1.1.1", "4"), (socket.AF_INET6, "2606:4700:4700::1111", "6")):
+    try:
+        with socket.socket(fam, socket.SOCK_STREAM) as s:
+            s.settimeout(3); s.connect((host, 443))
+        res["tcp" + v], reached = "CONNECTED", True
+    except OSError as e:
+        res["tcp" + v] = code(e)
+    try:
+        with socket.socket(fam, socket.SOCK_DGRAM) as s:
+            s.settimeout(3); s.sendto(query, (host, 53))
+            try:
+                s.recvfrom(512); res["udp" + v], reached = "ANSWERED", True
+            except OSError:
+                res["udp" + v], reached = "SENT", True
+    except OSError as e:
+        res["udp" + v] = code(e)
+print(" ".join(k + "=" + res[k] for k in sorted(res)))
+raise SystemExit(3 if reached else 0)
+' 2>&1); WR=$?
+  if [[ $WR -eq 0 ]]; then
+    echo "[harness] egress smoke PASS: direct sockets from a worker uid are dropped (${WS})"
+  elif [[ $WR -ne 3 ]]; then
+    echo "[harness] egress smoke INCONCLUSIVE: the probe did not run (exit ${WR}: ${WS//$'\n'/ })"
+    [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" ]] && EGRESS_REFUSE="the direct-socket probe did not run"
+  elif [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" ]]; then
+    echo "[harness] egress smoke FAIL: a worker uid's own socket left the container (${WS}) where proxy-only egress is expected"
+    EGRESS_REFUSE="a worker uid's own socket left the container"
+  else
+    echo "[harness] egress smoke INFORMATIONAL: a worker uid's own socket can leave the container (${WS}); proxy-only egress is not in force here"
+  fi
+  set -e
+} || true
+# Fail closed: where the image expects proxy-only egress (HARNESS_EGRESS_EXPECT,
+# set from the same build argument as the manifest's network block), a probe
+# that reached out or could not run stops the harness here, before any worker
+# starts, rather than serving agents whose commands reach the internet
+# directly. The rollback is the previous version.
+if [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" && -z "${EGRESS_PROBED:-}" ]]; then
+  EGRESS_REFUSE="the direct-socket probe was never reached"
+fi
+if [[ -n "${EGRESS_REFUSE:-}" ]]; then
+  echo "[harness] FATAL: proxy-only egress is expected but ${EGRESS_REFUSE}; refusing to serve"
+  exit 1
+fi
+
 # --- the proxy runs as harness-proxy, not root ------------------------------
 # With the runtime's proxy-only egress (manifest network.egress, proxy_uid
 # 9400), only this uid's sockets may leave the container: root, the workers
@@ -419,66 +484,8 @@ export no_proxy="${NO_PROXY}"
       echo "[harness] shell smoke: egress check skipped (mode=${HARNESS_EGRESS_MODE:-unset} admits no direct fetch)"
       ;;
   esac
-  # 3. Direct sockets. Under the runtime's proxy-only egress a worker uid's
-  #    own sockets must not leave the container: a TCP connect and a DNS query
-  #    to 1.1.1.1, over IPv4 and IPv6, as the public shell's worker uid, with
-  #    no_new_privs and no capabilities. Only outcomes are printed. A socket
-  #    that reaches out is a FAIL where proxy-only is expected
-  #    (HARNESS_EGRESS_EXPECT=proxy-only), and otherwise informational: the
-  #    runtime does not tell this container which egress mode it enforces.
-  EGRESS_PROBED=1
-  WS=$(setpriv --reuid=10000 --regid=10000 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- \
-    python3 -I -c '
-import errno, socket
-query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x08privasys\x03org\x00\x00\x01\x00\x01"
-def code(e):
-    return "timeout" if isinstance(e, TimeoutError) else errno.errorcode.get(e.errno, str(e.errno))
-res, reached = {}, False
-for fam, host, v in ((socket.AF_INET, "1.1.1.1", "4"), (socket.AF_INET6, "2606:4700:4700::1111", "6")):
-    try:
-        with socket.socket(fam, socket.SOCK_STREAM) as s:
-            s.settimeout(3); s.connect((host, 443))
-        res["tcp" + v], reached = "CONNECTED", True
-    except OSError as e:
-        res["tcp" + v] = code(e)
-    try:
-        with socket.socket(fam, socket.SOCK_DGRAM) as s:
-            s.settimeout(3); s.sendto(query, (host, 53))
-            try:
-                s.recvfrom(512); res["udp" + v], reached = "ANSWERED", True
-            except OSError:
-                res["udp" + v], reached = "SENT", True
-    except OSError as e:
-        res["udp" + v] = code(e)
-print(" ".join(k + "=" + res[k] for k in sorted(res)))
-raise SystemExit(3 if reached else 0)
-' 2>&1); WR=$?
-  if [[ $WR -eq 0 ]]; then
-    echo "[harness] egress smoke PASS: direct sockets from a worker uid are dropped (${WS})"
-  elif [[ $WR -ne 3 ]]; then
-    echo "[harness] egress smoke INCONCLUSIVE: the probe did not run (exit ${WR}: ${WS//$'\n'/ })"
-    [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" ]] && EGRESS_REFUSE="the direct-socket probe did not run"
-  elif [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" ]]; then
-    echo "[harness] egress smoke FAIL: a worker uid's own socket left the container (${WS}) where proxy-only egress is expected"
-    EGRESS_REFUSE="a worker uid's own socket left the container"
-  else
-    echo "[harness] egress smoke INFORMATIONAL: a worker uid's own socket can leave the container (${WS}); proxy-only egress is not in force here"
-  fi
   set -e
 } || true
-# Fail closed: where the image expects proxy-only egress (HARNESS_EGRESS_EXPECT,
-# set from the same build argument as the manifest's network block), a probe
-# that reached out or could not run stops the harness here, before any worker
-# starts, rather than serving agents whose commands reach the internet
-# directly. The rollback is the previous version.
-if [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" && -z "${EGRESS_PROBED:-}" ]]; then
-  EGRESS_REFUSE="the direct-socket probe was never reached"
-fi
-if [[ -n "${EGRESS_REFUSE:-}" ]]; then
-  echo "[harness] FATAL: proxy-only egress is expected but ${EGRESS_REFUSE}; refusing to serve"
-  kill -TERM "$PROXY_PID" 2>/dev/null
-  exit 1
-fi
 
 # Boot smoke: one headless agent turn through the proxy to Confidential AI,
 # proving the model leg works IN THE ENCLAVE (on-platform: attested client
