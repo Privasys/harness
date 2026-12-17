@@ -409,6 +409,7 @@ export no_proxy="${NO_PROXY}"
   #    that reaches out is a FAIL where proxy-only is expected
   #    (HARNESS_EGRESS_EXPECT=proxy-only), and otherwise informational: the
   #    runtime does not tell this container which egress mode it enforces.
+  EGRESS_PROBED=1
   WS=$(setpriv --reuid=10000 --regid=10000 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- \
     python3 -I -c '
 import errno, socket
@@ -439,13 +440,28 @@ raise SystemExit(3 if reached else 0)
     echo "[harness] egress smoke PASS: direct sockets from a worker uid are dropped (${WS})"
   elif [[ $WR -ne 3 ]]; then
     echo "[harness] egress smoke INCONCLUSIVE: the probe did not run (exit ${WR}: ${WS//$'\n'/ })"
+    [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" ]] && EGRESS_REFUSE="the direct-socket probe did not run"
   elif [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" ]]; then
     echo "[harness] egress smoke FAIL: a worker uid's own socket left the container (${WS}) where proxy-only egress is expected"
+    EGRESS_REFUSE="a worker uid's own socket left the container"
   else
     echo "[harness] egress smoke INFORMATIONAL: a worker uid's own socket can leave the container (${WS}); proxy-only egress is not in force here"
   fi
   set -e
 } || true
+# Fail closed: where the image expects proxy-only egress (HARNESS_EGRESS_EXPECT,
+# set from the same build argument as the manifest's network block), a probe
+# that reached out or could not run stops the harness here, before any worker
+# starts, rather than serving agents whose commands reach the internet
+# directly. The rollback is the previous version.
+if [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" && -z "${EGRESS_PROBED:-}" ]]; then
+  EGRESS_REFUSE="the direct-socket probe was never reached"
+fi
+if [[ -n "${EGRESS_REFUSE:-}" ]]; then
+  echo "[harness] FATAL: proxy-only egress is expected but ${EGRESS_REFUSE}; refusing to serve"
+  kill -TERM "$PROXY_PID" 2>/dev/null
+  exit 1
+fi
 
 # Boot smoke: one headless agent turn through the proxy to Confidential AI,
 # proving the model leg works IN THE ENCLAVE (on-platform: attested client
