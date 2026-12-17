@@ -323,7 +323,7 @@ FROM node:24-bookworm-slim
 # egress for a boot-time registry fetch.
 RUN corepack enable && corepack prepare pnpm@11.7.0 --activate \
  && apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl poppler-utils \
+      ca-certificates curl git poppler-utils \
       python3 python3-openpyxl python3-docx python3-pypdf && rm -rf /var/lib/apt/lists/*
 # python3 and the libraries the office skill names (openpyxl, python-docx,
 # pypdf), from Debian's signed archive: the skill expects a Python, and
@@ -332,6 +332,10 @@ RUN corepack enable && corepack prepare pnpm@11.7.0 --activate \
 # poppler-utils gives the agent pdftotext and pdfinfo: dsh's read tool takes
 # UTF-8 text only, so a PDF dropped in the composer could not be read at all
 # (the agent looked for python3, pdftotext and strings, and found none).
+# git lets the agent version its work and drives the changes panel. A
+# repository's own config can make git run commands (filters, textconv,
+# external diff): the agent's git runs inside the command sandbox, and the
+# panel's git is confined the same way (overlay 2e4), never in dsh's domain.
 # No bubblewrap: it needs a user namespace, which the runtime's container
 # hardening refuses, so it could never start here. dsh confines every command
 # with Landlock instead (the launcher built in the dsh stage, checked at boot

@@ -673,6 +673,15 @@ edit('packages/sandbox/sandbox/src/escalation.ts', [
     `export const ESCALATION_TARGETS: readonly SandboxMode[] = ['workspace-write', 'danger-full-access']`,
     `export const ESCALATION_TARGETS: readonly SandboxMode[] = ['workspace-write']`,
   ],
+  [
+    // The hint rides every denial and does not know the call's mode. Here the
+    // only escalation left is read-only to workspace-write, so the old text
+    // ("escalation available") sent a workspace-write session into a retry
+    // that could never be granted.
+    'escalation hint names the only escalation there is',
+    "  return `[sandbox: escalation available — retry this exact ${subject} once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]`\n",
+    "  return `[sandbox: only a read-only session can escalate: retry this exact ${subject} once with sandbox_permissions workspace-write + justification, and the approval prompt asks the user. Under workspace-write nothing wider exists: do not retry, keep the work inside the workspace]`\n",
+  ],
 ])
 edit('packages/sandbox/sandbox-policy/src/index.ts', [
   [
