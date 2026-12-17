@@ -329,10 +329,15 @@ RUN corepack enable && corepack prepare pnpm@11.7.0 --activate \
 # one per signed-in holder). Without an entry, git refuses to commit ("unable
 # to look up current user in the passwd file") and Node's os.userInfo() fails
 # (the terminal: uv_os_get_passwd ENOENT). No password, no login shell, no home.
+# uid 9400 is the egress proxy's own (entrypoint.sh starts it as this user):
+# with the runtime's proxy-only egress, only this uid's sockets may leave the
+# container, so root and the workers reach the network only through it.
 RUN for i in $(seq 10000 10999); do \
       echo "harness${i}:x:${i}:${i}:harness worker:/nonexistent:/usr/sbin/nologin" >> /etc/passwd; \
       echo "harness${i}:x:${i}:" >> /etc/group; \
-    done
+    done \
+ && echo "harness-proxy:x:9400:9400:harness egress proxy:/nonexistent:/usr/sbin/nologin" >> /etc/passwd \
+ && echo "harness-proxy:x:9400:" >> /etc/group
 # python3 and the libraries the office skill names (openpyxl, python-docx,
 # pypdf), from Debian's signed archive: the skill expects a Python, and
 # without one the agent rewrote a spreadsheet edit by hand in Node, at the
@@ -356,6 +361,31 @@ RUN for i in $(seq 10000 10999); do \
 COPY --from=dsh-builder /dsh /dsh
 COPY --from=dsh-builder /dsh-home /dsh-home
 COPY --from=proxy-builder /egress-proxy /usr/local/bin/egress-proxy
+# The proxy runs as harness-proxy (9400), not root, and holds only what its
+# work needs, as FILE capabilities (permitted and effective; none inheritable,
+# none ambient). Each is for something it does to a worker's files or
+# processes, which belong to other uids:
+#   chown             hand a worker its trees (chownTree, Lchown, fd chown)
+#   dac_override      read, write and remove inside workers' 0700 trees (the
+#                     mirror to Drive, restore, profiles, wiping a scratch)
+#   fowner            chmod and remove what it does not own (sticky /dev/shm)
+#   kill              stop a worker's process group
+#   net_bind_service  the ingress listener on $PORT, in case it is below 1024
+# Starting a worker needs setuid, setgid and setpcap, and a non-root process
+# loses its capabilities across execve, so those three sit on a separate copy
+# of setpriv that only root and the harness-proxy group can execute (0750):
+# a worker (other uid, groups cleared, no_new_privs, empty bounding set) can
+# neither run it nor gain from it. libcap2-bin is needed only to set these and
+# is purged in the same layer; the build fails if either set is missing.
+RUN apt-get update && apt-get install -y --no-install-recommends libcap2-bin \
+ && install -d -m 0755 /usr/local/lib/harness \
+ && install -m 0750 -o root -g 9400 /usr/bin/setpriv /usr/local/lib/harness/worker-setpriv \
+ && chown root:9400 /usr/local/bin/egress-proxy && chmod 0750 /usr/local/bin/egress-proxy \
+ && setcap 'cap_setuid,cap_setgid,cap_setpcap=ep' /usr/local/lib/harness/worker-setpriv \
+ && setcap 'cap_chown,cap_dac_override,cap_fowner,cap_kill,cap_net_bind_service=ep' /usr/local/bin/egress-proxy \
+ && getcap /usr/local/lib/harness/worker-setpriv | grep -q 'cap_setgid,cap_setuid,cap_setpcap=ep' \
+ && getcap /usr/local/bin/egress-proxy | grep -q 'cap_chown,cap_dac_override,cap_fowner,cap_kill,cap_net_bind_service=ep' \
+ && apt-get purge -y libcap2-bin && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 # Branded in the build stage (the persona names the product).
 COPY --from=dsh-builder /app/profile.cordis.yml /app/profile.cordis.yml
 # What the attestation panel lists as this deployment's composition: the dump the

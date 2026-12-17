@@ -261,12 +261,39 @@ SMOKE_TOKEN=""
 if [[ -z "${HARNESS_SKIP_BOOT_SMOKE:-}" ]]; then
   SMOKE_TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
 fi
+# --- the proxy runs as harness-proxy, not root ------------------------------
+# With the runtime's proxy-only egress (manifest network.egress, proxy_uid
+# 9400), only this uid's sockets may leave the container: root, the workers
+# and anything they start reach the network only through the proxy. The proxy
+# holds file capabilities for its own work (chown, dac_override, fowner,
+# kill, net_bind_service) and starts workers through the image's file-capable
+# setpriv copy (setuid, setgid, setpcap), which only its group can run.
+# setpriv here sets no no_new_privs, so those file capabilities apply.
+# Without the capabilities (an image that lost its xattrs) the proxy stays
+# root, as before, and says so: under proxy-only egress it then cannot reach
+# out, which the egress smoke below names.
+PROXY_RUN=()
+if [[ "$(id -u)" == 0 ]] && getent passwd harness-proxy >/dev/null 2>&1; then
+  if python3 -I -c 'import os, sys
+for p in sys.argv[1:]: os.getxattr(p, "security.capability")' \
+      /usr/local/bin/egress-proxy /usr/local/lib/harness/worker-setpriv 2>/dev/null; then
+    PROXY_UID="$(id -u harness-proxy)"
+    # What the proxy writes and this script laid out as root. Only the tops:
+    # the trees beneath belong to the workers' uids.
+    chown "${PROXY_UID}:${PROXY_UID}" "$HARNESS_USERS_DIR" "$HARNESS_POLICY_DIR" "$SESSION_ROOT" "$WORKSPACE_ROOT"
+    export HARNESS_WORKER_LAUNCHER=/usr/local/lib/harness/worker-setpriv
+    PROXY_RUN=(setpriv --reuid="$PROXY_UID" --regid="$PROXY_UID" --clear-groups --)
+    echo "[harness] egress proxy runs as harness-proxy (uid ${PROXY_UID}); workers start through ${HARNESS_WORKER_LAUNCHER}"
+  else
+    echo "[harness] WARNING: the proxy's file capabilities are missing from this image; it runs as root, and under proxy-only egress it cannot reach out"
+  fi
+fi
 HARNESS_SMOKE_TOKEN="$SMOKE_TOKEN" \
 EGRESS_PROXY_LISTEN=127.0.0.1:9411 \
 EGRESS_FORWARD_LISTEN=127.0.0.1:9412 \
 INGRESS_LISTEN="0.0.0.0:${PORT}" \
 DSH_UPSTREAM="$([[ "$HARNESS_WORKERS" == "1" ]] || echo "http://127.0.0.1:${DSH_PORT}")" \
-  /usr/local/bin/egress-proxy &
+  "${PROXY_RUN[@]}" /usr/local/bin/egress-proxy &
 PROXY_PID=$!
 for i in $(seq 1 50); do
   curl -sf --max-time 2 http://127.0.0.1:9411/healthz >/dev/null 2>&1 && break
@@ -297,15 +324,13 @@ export DEEPSEEK_API_KEY="${PRIVASYS_BEARER:-unset}"
 # HARNESS_EGRESS_MODE and logs every verdict — see proxy/forward.go for why we
 # interpose rather than prohibit.
 #
-# NO_PROXY must cover loopback (the model leg, the tool shims, dsh's own web
-# server) AND the enclave manager, which lives on the GATEWAY IP rather than
-# loopback. The Go side sets Proxy:nil on the manager client as well; this is
-# the belt to that braces, and it also covers any child process that talks to
-# the manager.
-MGR_HOST="$(sed -E 's#^[a-z]+://([^/:]+).*#\1#' <<<"${PRIVASYS_MANAGER_URL:-}")"
+# NO_PROXY covers loopback only (the model leg, the tool shims, dsh's own web
+# server). The enclave manager is not on it: only the proxy calls the manager,
+# with Proxy:nil on its own client, and under proxy-only egress a direct dial
+# from any other uid is dropped anyway.
 export HTTP_PROXY="http://127.0.0.1:9412"
 export HTTPS_PROXY="${HTTP_PROXY}"
-export NO_PROXY="localhost,127.0.0.1,::1,[::1]${MGR_HOST:+,${MGR_HOST}}"
+export NO_PROXY="localhost,127.0.0.1,::1,[::1]"
 # Lowercase too: undici reads the lowercase name first, so both casings must
 # always be written together or a client sees a half-configured policy.
 export http_proxy="${HTTP_PROXY}"
@@ -377,6 +402,48 @@ export no_proxy="${NO_PROXY}"
       echo "[harness] shell smoke: egress check skipped (mode=${HARNESS_EGRESS_MODE:-unset} admits no direct fetch)"
       ;;
   esac
+  # 3. Direct sockets. Under the runtime's proxy-only egress a worker uid's
+  #    own sockets must not leave the container: a TCP connect and a DNS query
+  #    to 1.1.1.1, over IPv4 and IPv6, as the public shell's worker uid, with
+  #    no_new_privs and no capabilities. Only outcomes are printed. A socket
+  #    that reaches out is a FAIL where proxy-only is expected
+  #    (HARNESS_EGRESS_EXPECT=proxy-only), and otherwise informational: the
+  #    runtime does not tell this container which egress mode it enforces.
+  WS=$(setpriv --reuid=10000 --regid=10000 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- \
+    python3 -I -c '
+import errno, socket
+query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x08privasys\x03org\x00\x00\x01\x00\x01"
+def code(e):
+    return "timeout" if isinstance(e, TimeoutError) else errno.errorcode.get(e.errno, str(e.errno))
+res, reached = {}, False
+for fam, host, v in ((socket.AF_INET, "1.1.1.1", "4"), (socket.AF_INET6, "2606:4700:4700::1111", "6")):
+    try:
+        with socket.socket(fam, socket.SOCK_STREAM) as s:
+            s.settimeout(3); s.connect((host, 443))
+        res["tcp" + v], reached = "CONNECTED", True
+    except OSError as e:
+        res["tcp" + v] = code(e)
+    try:
+        with socket.socket(fam, socket.SOCK_DGRAM) as s:
+            s.settimeout(3); s.sendto(query, (host, 53))
+            try:
+                s.recvfrom(512); res["udp" + v], reached = "ANSWERED", True
+            except OSError:
+                res["udp" + v], reached = "SENT", True
+    except OSError as e:
+        res["udp" + v] = code(e)
+print(" ".join(k + "=" + res[k] for k in sorted(res)))
+raise SystemExit(3 if reached else 0)
+' 2>&1); WR=$?
+  if [[ $WR -eq 0 ]]; then
+    echo "[harness] egress smoke PASS: direct sockets from a worker uid are dropped (${WS})"
+  elif [[ $WR -ne 3 ]]; then
+    echo "[harness] egress smoke INCONCLUSIVE: the probe did not run (exit ${WR}: ${WS//$'\n'/ })"
+  elif [[ "${HARNESS_EGRESS_EXPECT:-}" == "proxy-only" ]]; then
+    echo "[harness] egress smoke FAIL: a worker uid's own socket left the container (${WS}) where proxy-only egress is expected"
+  else
+    echo "[harness] egress smoke INFORMATIONAL: a worker uid's own socket can leave the container (${WS}); proxy-only egress is not in force here"
+  fi
   set -e
 } || true
 
