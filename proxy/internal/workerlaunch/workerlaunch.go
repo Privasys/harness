@@ -267,24 +267,25 @@ func Program(getenv Getenv, req Request, l Layout) []string {
 	return prog
 }
 
-// withheld names never reach a worker from the launcher's own environment:
-// the runtime's credentials and the coordinates only the proxy uses.
-var withheld = map[string]bool{
-	"PRIVASYS_MANAGER_URL": true, "PRIVASYS_CONTAINER_TOKEN": true,
-	"HARNESS_WORKER_LAUNCHER": true, "HARNESS_WORKER_LAUNCH_SOCKET": true,
-	"HARNESS_SMOKE_TOKEN": true, "HARNESS_WORKERS": true,
+// Passed lists the only names a worker takes from the launcher's own
+// environment, when set there: the process basics, and what dsh (at the pin)
+// reads at run time besides what the launcher sets itself. Every other name
+// is dropped, whatever it is called: the launcher is root and its environment
+// is the container's, platform configuration and credentials included.
+var Passed = map[string]bool{
+	"PATH": true, "LANG": true, "LANGUAGE": true, "LC_ALL": true, "LC_CTYPE": true, "LC_MESSAGES": true,
+	"TZ": true, "TERM": true, "TMPDIR": true,
+	"NODE_OPTIONS": true, "NODE_ENV": true,
+	"DSH_TELEMETRY_DISABLED": true,
 }
 
-// secretish refuses any other name that reads like a credential.
-var secretish = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|BEARER|CREDENTIAL|PRIVATE|API_KEY)`)
-
-// Env is a worker's environment: the launcher's own, less every credential,
-// with the worker's coordinates and its two tokens.
+// Env is a worker's environment: the allowlisted names from the launcher's
+// own, then the worker's coordinates and its two tokens, set here.
 func Env(getenv Getenv, environ []string, req Request, l Layout) []string {
 	env := map[string]string{}
 	for _, kv := range environ {
 		k, v, ok := strings.Cut(kv, "=")
-		if !ok || withheld[k] || secretish.MatchString(k) {
+		if !ok || !Passed[k] {
 			continue
 		}
 		env[k] = v

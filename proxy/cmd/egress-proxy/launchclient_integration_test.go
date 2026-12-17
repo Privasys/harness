@@ -63,7 +63,7 @@ func TestHelperProxyClient(t *testing.T) {
 	case <-time.After(40 * time.Second):
 		t.Fatal("the stop was not reported")
 	}
-	if !strings.Contains(out.String(), "detached") {
+	if !strings.Contains(out.String(), "seed=none detached") {
 		t.Fatalf("the worker's output did not come through: %q", out.String())
 	}
 }
@@ -94,11 +94,11 @@ func TestIntegrationProxyClient(t *testing.T) {
 	ll := filepath.Join(base, "landlock-run")
 	must(os.WriteFile(ll, []byte("#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n"), 0o755))
 	dsh := filepath.Join(base, "dsh.sh")
-	must(os.WriteFile(dsh, []byte("setsid sleep 600 </dev/null >/dev/null 2>&1 &\necho detached\nexec sleep 600\n"), 0o755))
+	must(os.WriteFile(dsh, []byte("setsid sleep 600 </dev/null >/dev/null 2>&1 &\necho \"seed=${FOO_SEED:-none} detached\"\nexec sleep 600\n"), 0o755))
 	run := filepath.Join(base, "run")
 	launcher := exec.Command(bin)
 	launcher.Env = append(os.Environ(), "HARNESS_LAUNCH_DIR="+run, "HARNESS_USERS_DIR="+users, "HARNESS_SESSIONS_TMPFS="+shm,
-		"HARNESS_LANDLOCK_RUN="+ll, "HARNESS_NODE=/bin/sh", "HARNESS_DSH_BIN="+dsh)
+		"HARNESS_LANDLOCK_RUN="+ll, "HARNESS_NODE=/bin/sh", "HARNESS_DSH_BIN="+dsh, "FOO_SEED=x")
 	var llog bytes.Buffer
 	launcher.Stdout, launcher.Stderr = &llog, &llog
 	must(launcher.Start())

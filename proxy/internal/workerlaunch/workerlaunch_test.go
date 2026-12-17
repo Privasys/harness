@@ -122,7 +122,8 @@ func TestEnvWithholdsCredentials(t *testing.T) {
 		return map[string]string{"EGRESS_FORWARD_LISTEN": "127.0.0.1:9412"}[k]
 	}
 	environ := []string{"PATH=/usr/bin", "PRIVASYS_CONTAINER_TOKEN=secret", "PRIVASYS_MANAGER_URL=http://m",
-		"HARNESS_SMOKE_TOKEN=s", "SOME_API_KEY=k", "GH_PASSWORD=p", "HARNESS_TOOL_HOSTS=a=b", "HOME=/root"}
+		"HARNESS_SMOKE_TOKEN=s", "SOME_API_KEY=k", "GH_PASSWORD=p", "HARNESS_TOOL_HOSTS=a=b", "HOME=/root",
+		"FOO_SEED=x", "VAULT_PASSPHRASE=y", "SIGNING_KEY=z", "DSH_TELEMETRY_DISABLED=1", "TZ=UTC"}
 	req := goodDsh()
 	out := Env(env, environ, req, LayoutFor(env, req.Key, ""))
 	got := map[string]string{}
@@ -130,13 +131,23 @@ func TestEnvWithholdsCredentials(t *testing.T) {
 		k, v, _ := strings.Cut(kv, "=")
 		got[k] = v
 	}
-	for _, k := range []string{"PRIVASYS_CONTAINER_TOKEN", "PRIVASYS_MANAGER_URL", "HARNESS_SMOKE_TOKEN", "SOME_API_KEY", "GH_PASSWORD"} {
+	// Only allowlisted names come through, whatever the others are called.
+	for _, k := range []string{"PRIVASYS_CONTAINER_TOKEN", "PRIVASYS_MANAGER_URL", "HARNESS_SMOKE_TOKEN", "SOME_API_KEY",
+		"GH_PASSWORD", "HARNESS_TOOL_HOSTS", "FOO_SEED", "VAULT_PASSPHRASE", "SIGNING_KEY"} {
 		if _, ok := got[k]; ok {
 			t.Errorf("%s reached the worker", k)
 		}
 	}
-	if got["PATH"] != "/usr/bin" || got["HARNESS_TOOL_HOSTS"] != "a=b" {
-		t.Errorf("plain configuration was dropped: %v", got)
+	if got["PATH"] != "/usr/bin" || got["TZ"] != "UTC" || got["DSH_TELEMETRY_DISABLED"] != "1" {
+		t.Errorf("an allowlisted name was dropped: %v", got)
+	}
+	setHere := map[string]bool{"HOME": true, "DSH_HOME": true, "USER": true, "SHELL": true, "PRIVASYS_SKILL_DIRS": true,
+		"PRIVASYS_BEARER": true, "DEEPSEEK_API_KEY": true, "DSH_INGRESS_TOKEN": true, "DEEPSEEK_BASE_URL": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "http_proxy": true, "https_proxy": true, "NO_PROXY": true, "no_proxy": true}
+	for k := range got {
+		if !Passed[k] && !setHere[k] {
+			t.Errorf("%s is neither allowlisted nor set by the launcher", k)
+		}
 	}
 	if got["PRIVASYS_BEARER"] != tok1 || got["DEEPSEEK_API_KEY"] != tok1 || got["DSH_INGRESS_TOKEN"] != tok2 {
 		t.Error("the worker's own tokens are missing")
