@@ -132,14 +132,18 @@ func TestDecideWorkerMode(t *testing.T) {
 		{"platform, root, no CAP_SETPCAP", decideWorkerMode(env(platform), caps(allCaps&^(1<<capSetpcap), nil), found, root, noFcaps), false, true, false, true, ""},
 		{"platform, root, no CAP_KILL", decideWorkerMode(env(platform), caps(allCaps&^(1<<capKill), nil), found, root, noFcaps), false, true, false, true, ""},
 		{"platform, caps unreadable", decideWorkerMode(env(platform), caps(0, errors.New("no proc")), found, root, noFcaps), false, true, false, true, ""},
-		// harness-proxy (9400): its own four caps, and the launcher's file caps.
-		{"platform, proxy uid, launcher with caps", decideWorkerMode(env(proxyPlatform), caps(own, nil), found, proxyUID, fcaps(launch, nil)), true, false, false, true, launcherPath},
-		{"platform, proxy uid, no launcher named", decideWorkerMode(env(platform), caps(own, nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
-		{"platform, proxy uid, launcher missing", decideWorkerMode(env(proxyPlatform), caps(own, nil), notFound, proxyUID, fcaps(launch, nil)), false, false, true, true, ""},
-		{"platform, proxy uid, launcher without file caps", decideWorkerMode(env(proxyPlatform), caps(own, nil), found, proxyUID, noFcaps), false, true, false, true, ""},
-		{"platform, proxy uid, launcher lacks setpcap", decideWorkerMode(env(proxyPlatform), caps(own, nil), found, proxyUID, fcaps(launch&^(1<<capSetpcap), nil)), false, true, false, true, ""},
-		{"platform, proxy uid, no CAP_DAC_OVERRIDE", decideWorkerMode(env(proxyPlatform), caps(own&^(1<<capDacOverride), nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
-		{"platform, proxy uid, no CAP_CHOWN", decideWorkerMode(env(proxyPlatform), caps(own&^(1<<capChown), nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
+		// harness-proxy (9400): its own four caps and the three launch caps
+		// (under no_new_privs the launcher's file caps apply only where this
+		// process holds them), and the launcher's file caps.
+		{"platform, proxy uid, launcher with caps", decideWorkerMode(env(proxyPlatform), caps(allCaps, nil), found, proxyUID, fcaps(launch, nil)), true, false, false, true, launcherPath},
+		{"platform, proxy uid, own caps only (the 12-17 outage)", decideWorkerMode(env(proxyPlatform), caps(own, nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
+		{"platform, proxy uid, no CAP_SETUID", decideWorkerMode(env(proxyPlatform), caps(allCaps&^(1<<capSetuid), nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
+		{"platform, proxy uid, no launcher named", decideWorkerMode(env(platform), caps(allCaps, nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
+		{"platform, proxy uid, launcher missing", decideWorkerMode(env(proxyPlatform), caps(allCaps, nil), notFound, proxyUID, fcaps(launch, nil)), false, false, true, true, ""},
+		{"platform, proxy uid, launcher without file caps", decideWorkerMode(env(proxyPlatform), caps(allCaps, nil), found, proxyUID, noFcaps), false, true, false, true, ""},
+		{"platform, proxy uid, launcher lacks setpcap", decideWorkerMode(env(proxyPlatform), caps(allCaps, nil), found, proxyUID, fcaps(launch&^(1<<capSetpcap), nil)), false, true, false, true, ""},
+		{"platform, proxy uid, no CAP_DAC_OVERRIDE", decideWorkerMode(env(proxyPlatform), caps(allCaps&^(1<<capDacOverride), nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
+		{"platform, proxy uid, no CAP_CHOWN", decideWorkerMode(env(proxyPlatform), caps(allCaps&^(1<<capChown), nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
 		// The old trap: a non-root process holding setuid in CapEff, launching
 		// plain setpriv, would lose it at execve. Without a launcher: refused.
 		{"platform, non-root with all caps but plain setpriv", decideWorkerMode(env(platform), caps(allCaps, nil), found, proxyUID, noFcaps), false, true, false, true, ""},

@@ -86,8 +86,10 @@ type workerMode struct {
 // inherits root's set, so this process must hold setuid, setgid and setpcap.
 // As harness-proxy (uid 9400, the layout for proxy-only egress), plain
 // setpriv would start with none, so the launcher must be the image's copy
-// that carries those three as file capabilities (fileCaps reads them); this
-// process holds only its own: chown, dac_override, fowner and kill.
+// that carries those three as file capabilities (fileCaps reads them). This
+// process must hold them as well, beside its own (chown, dac_override, fowner
+// and kill): under the platform's no_new_privs, execve grants a file
+// capability only where the caller already holds it.
 //
 // Off the platform (a laptop) the old rule stands: per-user uids only as
 // root with setpriv, and HARNESS_WORKER_UIDS=0 turns them off.
@@ -120,10 +122,12 @@ func decideWorkerMode(getenv func(string) string, capEff func() (uint64, error),
 		m.refused = fmt.Sprintf("this process's capabilities cannot be read (%v)", err)
 		return m
 	}
-	need := proxyCaps
-	if root {
-		need = append(append([]capBit{}, launchCaps...), proxyCaps...)
-	}
+	// Root or not, this process holds the launch caps too. As root, plain
+	// setpriv inherits them. As harness-proxy, the platform's containers run
+	// with no_new_privs, and under it execve grants the launcher's file
+	// capabilities only where this process already holds them (2026-12-17:
+	// without them, every worker start failed with setresuid EPERM).
+	need := append(append([]capBit{}, launchCaps...), proxyCaps...)
 	if missing := missingCaps(caps, need); len(missing) > 0 {
 		m.refused = "this process lacks " + strings.Join(missing, ", ") + ", so a worker could not be started as its own uid and tended"
 		return m

@@ -267,8 +267,11 @@ fi
 # and anything they start reach the network only through the proxy. The proxy
 # holds file capabilities for its own work (chown, dac_override, fowner,
 # kill, net_bind_service) and starts workers through the image's file-capable
-# setpriv copy (setuid, setgid, setpcap), which only its group can run.
-# setpriv here sets no no_new_privs, so those file capabilities apply.
+# setpriv copy (setuid, setgid, setpcap), which only its group can run. The
+# platform runs this container under no_new_privs, where execve grants a file
+# capability only if the caller already holds it: root does, so the proxy
+# gets its set, and the proxy carries setuid, setgid and setpcap too so that
+# the launcher gets those three in turn.
 # Without the capabilities (an image that lost its xattrs) the proxy stays
 # root, as before, and says so: under proxy-only egress it then cannot reach
 # out, which the egress smoke below names.

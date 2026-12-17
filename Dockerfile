@@ -371,24 +371,30 @@ COPY --from=proxy-builder /egress-proxy /usr/local/bin/egress-proxy
 #   fowner            chmod and remove what it does not own (sticky /dev/shm)
 #   kill              stop a worker's process group
 #   net_bind_service  the ingress listener on $PORT, in case it is below 1024
+#   setuid, setgid,   held so the launcher below can have them: see next
+#   setpcap
 # Starting a worker needs setuid, setgid and setpcap, and a non-root process
 # loses its capabilities across execve, so those three sit on a separate copy
 # of setpriv that only root and the harness-proxy group can execute (0750):
 # a worker (other uid, groups cleared, no_new_privs, empty bounding set) can
-# neither run it nor gain from it. The proxy binary is 0750 root:harness-proxy
-# for the same reason: a worker uid cannot exec it, so its file capabilities
-# are out of reach even before no_new_privs would void them (defence in
-# depth). Nothing may set no_new_privs before the proxy's own exec, or its
-# file capabilities would not apply. libcap2-bin is needed only to set these and
-# is purged in the same layer; the build fails if either set is missing.
+# neither run it nor gain from it. The platform's containers run with
+# no_new_privs set from the start (containerd's default spec), and under it
+# execve grants a file capability only if the caller already holds it in its
+# permitted set. So the proxy carries the same three as well, or the
+# launcher's would be voided and every worker refused (2026-12-17: setresuid
+# EPERM on every worker start). The proxy never calls setuid itself; its
+# children get those three only through the launcher. The proxy binary is
+# 0750 root:harness-proxy for the same reason as the launcher: a worker uid
+# cannot exec it. libcap2-bin is needed only to set these and is purged in
+# the same layer; the build fails if either set is missing.
 RUN apt-get update && apt-get install -y --no-install-recommends libcap2-bin \
  && install -d -m 0755 /usr/local/lib/harness \
  && install -m 0750 -o root -g 9400 /usr/bin/setpriv /usr/local/lib/harness/worker-setpriv \
  && chown root:9400 /usr/local/bin/egress-proxy && chmod 0750 /usr/local/bin/egress-proxy \
  && setcap 'cap_setuid,cap_setgid,cap_setpcap=ep' /usr/local/lib/harness/worker-setpriv \
- && setcap 'cap_chown,cap_dac_override,cap_fowner,cap_kill,cap_net_bind_service=ep' /usr/local/bin/egress-proxy \
+ && setcap 'cap_chown,cap_dac_override,cap_fowner,cap_kill,cap_net_bind_service,cap_setuid,cap_setgid,cap_setpcap=ep' /usr/local/bin/egress-proxy \
  && getcap /usr/local/lib/harness/worker-setpriv | grep -q 'cap_setgid,cap_setuid,cap_setpcap=ep' \
- && getcap /usr/local/bin/egress-proxy | grep -q 'cap_chown,cap_dac_override,cap_fowner,cap_kill,cap_net_bind_service=ep' \
+ && getcap /usr/local/bin/egress-proxy | grep -q 'cap_chown,cap_dac_override,cap_fowner,cap_kill,cap_setgid,cap_setuid,cap_setpcap,cap_net_bind_service=ep' \
  && apt-get purge -y libcap2-bin && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 # Branded in the build stage (the persona names the product).
 COPY --from=dsh-builder /app/profile.cordis.yml /app/profile.cordis.yml
