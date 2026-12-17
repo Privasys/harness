@@ -15,7 +15,18 @@ RUN git clone https://github.com/Privasys/ra-tls-clients /build/attested-harness
 COPY proxy /build/attested-harness/proxy
 WORKDIR /build/attested-harness/proxy
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
-      -o /egress-proxy ./cmd/egress-proxy
+      -o /egress-proxy ./cmd/egress-proxy \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+      -o /worker-launcher ./cmd/worker-launcher
+# The proxy's tests, and the worker launcher's integration test as root (a
+# real launcher, a client as uid 9400, a worker that detaches a setsid'd
+# grandchild, which the stop must leave no trace of). Required to PASS.
+RUN bash -euo pipefail -c '\
+    go test -count=1 ./... ; \
+    IT_LAUNCHER=/worker-launcher go test -count=1 -tags launcherintegration -run Integration -v \
+      ./cmd/worker-launcher ./cmd/egress-proxy 2>&1 | tee /tmp/launcher-it.log ; \
+    grep -q "^--- PASS: TestIntegrationSetsidGrandchild" /tmp/launcher-it.log ; \
+    grep -q "^--- PASS: TestIntegrationProxyClient" /tmp/launcher-it.log'
 
 # ---- dsh at the pin -------------------------------------------------------
 FROM node:24-bookworm AS dsh-builder
@@ -361,40 +372,32 @@ RUN for i in $(seq 10000 10999); do \
 COPY --from=dsh-builder /dsh /dsh
 COPY --from=dsh-builder /dsh-home /dsh-home
 COPY --from=proxy-builder /egress-proxy /usr/local/bin/egress-proxy
+COPY --from=proxy-builder /worker-launcher /usr/local/lib/harness/worker-launcher
 # The proxy runs as harness-proxy (9400), not root, and holds only what its
-# work needs, as FILE capabilities (permitted and effective; none inheritable,
-# none ambient). Each is for something it does to a worker's files or
-# processes, which belong to other uids:
+# work on the workers' trees needs, as FILE capabilities (permitted and
+# effective; none inheritable, none ambient), for files that belong to other
+# uids:
 #   chown             hand a worker its trees (chownTree, Lchown, fd chown)
 #   dac_override      read, write and remove inside workers' 0700 trees (the
 #                     mirror to Drive, restore, profiles, wiping a scratch)
 #   fowner            chmod and remove what it does not own (sticky /dev/shm)
-#   kill              stop a worker's process group
 #   net_bind_service  the ingress listener on $PORT, in case it is below 1024
-#   setuid, setgid,   held so the launcher below can have them: see next
-#   setpcap
-# Starting a worker needs setuid, setgid and setpcap, and a non-root process
-# loses its capabilities across execve, so those three sit on a separate copy
-# of setpriv that only root and the harness-proxy group can execute (0750):
-# a worker (other uid, groups cleared, no_new_privs, empty bounding set) can
-# neither run it nor gain from it. The platform's containers run with
-# no_new_privs set from the start (containerd's default spec), and under it
-# execve grants a file capability only if the caller already holds it in its
-# permitted set. So the proxy carries the same three as well, or the
-# launcher's would be voided and every worker refused (2026-12-17: setresuid
-# EPERM on every worker start). The proxy never calls setuid itself; its
-# children get those three only through the launcher. The proxy binary is
-# 0750 root:harness-proxy for the same reason as the launcher: a worker uid
-# cannot exec it. libcap2-bin is needed only to set these and is purged in
-# the same layer; the build fails if either set is missing.
+# No set*id and no kill: workers are started and stopped by the root worker
+# launcher (cmd/worker-launcher), which the entrypoint starts before the proxy
+# and which answers the proxy's uid alone, for worker uids 10000-10999 only,
+# with command lines it builds itself. The proxy refuses every worker at boot
+# if it ever holds a set*id capability again. The platform's containers run
+# with no_new_privs, under which a file capability applies only where the
+# caller holds it already: root does when it starts the proxy. The launcher
+# is root's alone (0700); the proxy binary is 0750 root:harness-proxy, so a
+# worker uid cannot exec it. libcap2-bin is needed only to set these and is
+# purged in the same layer; the build fails if the set is not exactly this.
 RUN apt-get update && apt-get install -y --no-install-recommends libcap2-bin \
- && install -d -m 0755 /usr/local/lib/harness \
- && install -m 0750 -o root -g 9400 /usr/bin/setpriv /usr/local/lib/harness/worker-setpriv \
+ && chown root:root /usr/local/lib/harness/worker-launcher && chmod 0700 /usr/local/lib/harness/worker-launcher \
  && chown root:9400 /usr/local/bin/egress-proxy && chmod 0750 /usr/local/bin/egress-proxy \
- && setcap 'cap_setuid,cap_setgid,cap_setpcap=ep' /usr/local/lib/harness/worker-setpriv \
- && setcap 'cap_chown,cap_dac_override,cap_fowner,cap_kill,cap_net_bind_service,cap_setuid,cap_setgid,cap_setpcap=ep' /usr/local/bin/egress-proxy \
- && getcap /usr/local/lib/harness/worker-setpriv | grep -q 'cap_setgid,cap_setuid,cap_setpcap=ep' \
- && getcap /usr/local/bin/egress-proxy | grep -q 'cap_chown,cap_dac_override,cap_fowner,cap_kill,cap_setgid,cap_setuid,cap_setpcap,cap_net_bind_service=ep' \
+ && setcap 'cap_chown,cap_dac_override,cap_fowner,cap_net_bind_service=ep' /usr/local/bin/egress-proxy \
+ && test "$(getcap /usr/local/bin/egress-proxy)" = '/usr/local/bin/egress-proxy cap_chown,cap_dac_override,cap_fowner,cap_net_bind_service=ep' \
+ && test -z "$(getcap /usr/local/lib/harness/worker-launcher)" \
  && apt-get purge -y libcap2-bin && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 # Branded in the build stage (the persona names the product).
 COPY --from=dsh-builder /app/profile.cordis.yml /app/profile.cordis.yml

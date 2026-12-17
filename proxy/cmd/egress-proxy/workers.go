@@ -30,6 +30,7 @@ package main
 // at stop once the Drive verifiably holds the conversations, and at boot.
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -52,6 +53,7 @@ import (
 	"time"
 
 	"github.com/Privasys/attested-harness/proxy/internal/capability"
+	"github.com/Privasys/attested-harness/proxy/internal/workerlaunch"
 )
 
 const (
@@ -81,7 +83,9 @@ type Worker struct {
 	// copy of anything that is theirs.
 	Skills string
 
-	cmd    *exec.Cmd
+	cmd *exec.Cmd
+	// proc is the worker when the root launcher started it (launchclient).
+	proc   *launched
 	syncer *capability.Syncer
 	// holder is set when the worker's roots are the holder's folder
 	// (holders.go), which persists locked instead of being wiped.
@@ -166,14 +170,16 @@ func newWorkerManager(cfg config, broker *capability.Broker, client *http.Client
 	// How workers are started, and whether they may start at all
 	// (workerconfine.go). On the platform a worker that cannot be confined is
 	// never started bare.
-	mode := decideWorkerMode(os.Getenv, readCapEff, exec.LookPath, os.Getuid, readFileCaps)
+	mode := decideWorkerMode(os.Getenv, readCaps, exec.LookPath, os.Getuid, isSocket)
 	if mode.fatal != "" {
 		log.Fatalf("[workers] FATAL: %s", mode.fatal)
 	}
 	if mode.refused != "" {
 		log.Printf("[workers] REFUSED: %s; no worker will start until this is fixed", mode.refused)
 	}
-	if mode.useUIDs {
+	if mode.useUIDs && mode.socket != "" {
+		log.Printf("[workers] workers start through the root launcher at %s (this process: uid %d, no set*id capability)", mode.socket, os.Getuid())
+	} else if mode.useUIDs {
 		log.Printf("[workers] workers start through %s (this process: uid %d)", mode.launcher, os.Getuid())
 	}
 	useUIDs := mode.useUIDs
@@ -438,24 +444,54 @@ func (m *WorkerManager) start(w *Worker) {
 			}
 		}
 	}
-	cmd, err := m.command(w)
-	if err != nil {
-		log.Printf("[workers] %s: %v", w.Key, err)
-		m.failed(w)
-		return
-	}
-	w.cmd = cmd
-	if err := cmd.Start(); err != nil {
-		log.Printf("[workers] %s: start dsh: %v", w.Key, err)
-		m.failed(w)
-		return
-	}
-	log.Printf("[workers] %s: dsh started (pid %d, port %d, uid %d, subject %.8s…)", w.Key, cmd.Process.Pid, w.Port, w.UID, w.Subject)
-	go func() {
-		err := cmd.Wait()
-		if t, ok := cmd.Stdout.(*tokenRedactor); ok {
-			t.Flush()
+	var wait func() error
+	if m.mode.socket != "" {
+		// The root launcher starts it; this process holds no set*id
+		// capability (workerconfine.go, cmd/worker-launcher).
+		req, err := m.launchRequest(w, workerlaunch.KindDsh)
+		if err != nil {
+			log.Printf("[workers] %s: %v", w.Key, err)
+			m.failed(w)
+			return
 		}
+		out := &tokenRedactor{out: os.Stderr}
+		proc, err := launchWorker(m.mode.socket, req, out)
+		if err != nil {
+			log.Printf("[workers] %s: start dsh: %v", w.Key, err)
+			m.failed(w)
+			return
+		}
+		w.proc = proc
+		log.Printf("[workers] %s: dsh started by the launcher (pid %d, port %d, uid %d, subject %.8s…)", w.Key, proc.pid, w.Port, w.UID, w.Subject)
+		wait = func() error {
+			err := proc.Wait()
+			out.Flush()
+			return err
+		}
+	} else {
+		cmd, err := m.command(w)
+		if err != nil {
+			log.Printf("[workers] %s: %v", w.Key, err)
+			m.failed(w)
+			return
+		}
+		w.cmd = cmd
+		if err := cmd.Start(); err != nil {
+			log.Printf("[workers] %s: start dsh: %v", w.Key, err)
+			m.failed(w)
+			return
+		}
+		log.Printf("[workers] %s: dsh started (pid %d, port %d, uid %d, subject %.8s…)", w.Key, cmd.Process.Pid, w.Port, w.UID, w.Subject)
+		wait = func() error {
+			err := cmd.Wait()
+			if t, ok := cmd.Stdout.(*tokenRedactor); ok {
+				t.Flush()
+			}
+			return err
+		}
+	}
+	go func() {
+		err := wait()
 		log.Printf("[workers] %s: dsh exited: %v", w.Key, err)
 		close(w.exited)
 		if !w.isReady() {
@@ -833,25 +869,31 @@ func chownTree(root string, uid int) error {
 // profile and write its roots before dsh is started. Under root it is a
 // plain access check.
 func (m *WorkerManager) preflight(w *Worker) error {
-	script := `test -r "$1/profiles/web/package.json" || { echo "profile unreadable: $1/profiles/web/package.json"; exit 1; }
-test -w "$2" || { echo "workspace not writable: $2"; exit 1; }
-test -w "$3" || { echo "session root not writable: $3"; exit 1; }
-test -w "$1" || { echo "home not writable: $1"; exit 1; }
-: > "$2/.privasys-preflight" 2>/dev/null || { echo "workspace refuses a write: $2"; exit 1; }
-rm -f "$2/.privasys-preflight"
-if [ "$4" = 1 ]; then
-  # /var/tmp is world-writable, so only the worker's Landlock ruleset can
-  # refuse this write; a worker that could make it is not confined.
-  f=/var/tmp/.privasys-confine-$$
-  if ( : > "$f" ) 2>/dev/null; then rm -f "$f"; echo "not confined: a write outside the worker's roots succeeded"; exit 1; fi
-fi`
+	if m.mode.socket != "" {
+		// The launcher runs the same script, in the same confinement as the
+		// worker's own start, as the worker's uid.
+		req, err := m.launchRequest(w, workerlaunch.KindPreflight)
+		if err != nil {
+			return err
+		}
+		req.Confined = m.useUIDs
+		var out bytes.Buffer
+		proc, err := launchWorker(m.mode.socket, req, &out)
+		if err != nil {
+			return err
+		}
+		if err := proc.Wait(); err != nil {
+			return fmt.Errorf("%s (%v)", strings.TrimSpace(out.String()), err)
+		}
+		return nil
+	}
 	confined := "0"
 	if m.useUIDs {
 		confined = "1"
 	}
 	// The same launch as the worker's own (workerArgv), so a launcher that
 	// cannot confine this worker stops it here, with the launcher's message.
-	argv, err := workerArgv(w, []string{"sh", "-c", script, "preflight", w.Home, w.Workspace, w.Sessions, confined},
+	argv, err := workerArgv(w, []string{"sh", "-c", workerlaunch.PreflightScript, "preflight", w.Home, w.Workspace, w.Sessions, confined},
 		envOr("HARNESS_LANDLOCK_RUN", defaultLandlockRun), m.mode)
 	if err != nil {
 		return err
@@ -987,7 +1029,16 @@ func (m *WorkerManager) Stop(w *Worker) {
 		delete(m.cooldown, w.Key)
 		m.mu.Unlock()
 	}()
-	if w.cmd != nil && w.cmd.Process != nil {
+	if w.proc != nil {
+		// The launcher signals the group, then ends every process of the
+		// worker's uid; the worker's exit is reported once none is left.
+		w.proc.Stop()
+		select {
+		case <-w.exited:
+		case <-time.After(45 * time.Second):
+			log.Printf("[workers] %s: the launcher did not report the worker gone within 45s", w.Key)
+		}
+	} else if w.cmd != nil && w.cmd.Process != nil {
 		_ = signalGroup(w.cmd.Process.Pid, syscall.SIGTERM)
 		select {
 		case <-w.exited:

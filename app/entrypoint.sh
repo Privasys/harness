@@ -265,28 +265,42 @@ fi
 # With the runtime's proxy-only egress (manifest network.egress, proxy_uid
 # 9400), only this uid's sockets may leave the container: root, the workers
 # and anything they start reach the network only through the proxy. The proxy
-# holds file capabilities for its own work (chown, dac_override, fowner,
-# kill, net_bind_service) and starts workers through the image's file-capable
-# setpriv copy (setuid, setgid, setpcap), which only its group can run. The
-# platform runs this container under no_new_privs, where execve grants a file
-# capability only if the caller already holds it: root does, so the proxy
-# gets its set, and the proxy carries setuid, setgid and setpcap too so that
-# the launcher gets those three in turn.
+# holds file capabilities for its work on the workers' trees (chown,
+# dac_override, fowner, net_bind_service) and no set*id capability: the root
+# worker launcher, started here first, starts and stops every worker, for the
+# proxy's uid alone and only as a worker uid (10000-10999). The platform runs
+# this container under no_new_privs, where execve grants a file capability
+# only if the caller already holds it: root does, so the proxy gets its set.
+# If the launcher dies, this script ends the container (wait below): workers
+# are never left without it, nor started any other way.
 # Without the capabilities (an image that lost its xattrs) the proxy stays
 # root, as before, and says so: under proxy-only egress it then cannot reach
 # out, which the egress smoke below names.
 PROXY_RUN=()
+LAUNCHER_PID=""
 if [[ "$(id -u)" == 0 ]] && getent passwd harness-proxy >/dev/null 2>&1; then
   if python3 -I -c 'import os, sys
 for p in sys.argv[1:]: os.getxattr(p, "security.capability")' \
-      /usr/local/bin/egress-proxy /usr/local/lib/harness/worker-setpriv 2>/dev/null; then
+      /usr/local/bin/egress-proxy 2>/dev/null && [[ -x /usr/local/lib/harness/worker-launcher ]]; then
     PROXY_UID="$(id -u harness-proxy)"
     # What the proxy writes and this script laid out as root. Only the tops:
     # the trees beneath belong to the workers' uids.
     chown "${PROXY_UID}:${PROXY_UID}" "$HARNESS_USERS_DIR" "$HARNESS_POLICY_DIR" "$SESSION_ROOT" "$WORKSPACE_ROOT"
-    export HARNESS_WORKER_LAUNCHER=/usr/local/lib/harness/worker-setpriv
+    EGRESS_PROXY_LISTEN=127.0.0.1:9411 EGRESS_FORWARD_LISTEN=127.0.0.1:9412 \
+      /usr/local/lib/harness/worker-launcher &
+    LAUNCHER_PID=$!
+    export HARNESS_WORKER_LAUNCH_SOCKET=/run/harness/launch.sock
+    for i in $(seq 1 50); do
+      [[ -S "$HARNESS_WORKER_LAUNCH_SOCKET" ]] && break
+      kill -0 "$LAUNCHER_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    if [[ ! -S "$HARNESS_WORKER_LAUNCH_SOCKET" ]] || ! kill -0 "$LAUNCHER_PID" 2>/dev/null; then
+      echo "[harness] FATAL: the worker launcher did not come up; refusing to serve"
+      exit 1
+    fi
     PROXY_RUN=(setpriv --reuid="$PROXY_UID" --regid="$PROXY_UID" --clear-groups --)
-    echo "[harness] egress proxy runs as harness-proxy (uid ${PROXY_UID}); workers start through ${HARNESS_WORKER_LAUNCHER}"
+    echo "[harness] egress proxy runs as harness-proxy (uid ${PROXY_UID}); workers start through the root launcher (pid ${LAUNCHER_PID})"
   else
     echo "[harness] WARNING: the proxy's file capabilities are missing from this image; it runs as root, and under proxy-only egress it cannot reach out"
   fi
@@ -492,6 +506,26 @@ if [[ -z "${HARNESS_SKIP_BOOT_SMOKE:-}" ]]; then
   SMOKE_TOKEN=""
 fi
 
+# --- a worker starts through the launcher, or nothing is served -------------
+# The system worker is the first the root launcher starts. Until it answers,
+# the ingress says "starting"; one that never does is a broken launch (12-17:
+# every start refused for eight hours behind a green boot), so the container
+# refuses to serve instead of answering "starting" for ever.
+if [[ -n "$LAUNCHER_PID" ]]; then
+  CODE=503
+  for i in $(seq 1 300); do
+    CODE=$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -H "Host: ${HARNESS_PUBLIC_HOST:-localhost}" "http://127.0.0.1:${PORT}/" || true)
+    [[ "$CODE" != 503 && "$CODE" != 000 ]] && break
+    sleep 0.2
+  done
+  if [[ "$CODE" == 503 || "$CODE" == 000 ]]; then
+    echo "[harness] FATAL: no worker started through the launcher within 60s; refusing to serve"
+    kill -TERM "$PROXY_PID" "$LAUNCHER_PID" 2>/dev/null
+    exit 1
+  fi
+  echo "[harness] worker smoke PASS: the system worker started through the root launcher and answers (HTTP ${CODE})"
+fi
+
 TRUST=()
 if [[ -n "${HARNESS_PUBLIC_HOST:-}" ]]; then
   TRUST=(--trusted-host "${HARNESS_PUBLIC_HOST}")
@@ -518,8 +552,21 @@ if [[ "$HARNESS_WORKERS" == "1" ]]; then
   # groups). Per-user caches live under /data/users/<key> (laid out above,
   # before the proxy started); their owning uids are unprivileged and never
   # see another user's directory.
-  trap 'kill -TERM "$PROXY_PID" 2>/dev/null' TERM INT
+  trap 'kill -TERM "$PROXY_PID" ${LAUNCHER_PID:+"$LAUNCHER_PID"} 2>/dev/null' TERM INT
   echo "[harness] per-user dsh workers under the proxy (pid ${PROXY_PID}); proxy fronts 0.0.0.0:${PORT} (trusted-host ${HARNESS_PUBLIC_HOST:-none})"
+  if [[ -n "$LAUNCHER_PID" ]]; then
+    # Either one ending ends the container: the proxy without the launcher
+    # could start no worker, and the launcher without the proxy has no peer.
+    rc=0
+    wait -n "$PROXY_PID" "$LAUNCHER_PID" || rc=$?
+    if ! kill -0 "$LAUNCHER_PID" 2>/dev/null; then
+      echo "[harness] FATAL: the worker launcher exited (${rc}); stopping"
+      kill -TERM "$PROXY_PID" 2>/dev/null
+      exit 1
+    fi
+    kill -TERM "$LAUNCHER_PID" 2>/dev/null
+    exit $rc
+  fi
   wait "$PROXY_PID"
   exit $?
 fi

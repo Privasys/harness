@@ -93,26 +93,21 @@ func TestWorkerArgvNeverBareOnThePlatform(t *testing.T) {
 
 func TestDecideWorkerMode(t *testing.T) {
 	const launch = uint64(1)<<capSetuid | 1<<capSetgid | 1<<capSetpcap
-	const own = uint64(1)<<capChown | 1<<capDacOverride | 1<<capFowner | 1<<capKill
-	const allCaps = launch | own
+	const own = uint64(1)<<capChown | 1<<capDacOverride | 1<<capFowner
+	const rootSet = launch | own | 1<<capKill
 	env := func(kv map[string]string) func(string) string { return func(k string) string { return kv[k] } }
-	caps := func(v uint64, err error) func() (uint64, error) { return func() (uint64, error) { return v, err } }
-	found := func(name string) (string, error) {
-		if name == "setpriv" {
-			return "/usr/bin/setpriv", nil
-		}
-		return name, nil
+	caps := func(eff, prm uint64, err error) func() (uint64, uint64, error) {
+		return func() (uint64, uint64, error) { return eff, prm, err }
 	}
+	found := func(name string) (string, error) { return "/usr/bin/" + name, nil }
 	notFound := func(string) (string, error) { return "", errors.New("not found") }
 	root := func() int { return 0 }
 	proxyUID := func() int { return 9400 }
-	fcaps := func(v uint64, err error) func(string) (uint64, error) {
-		return func(string) (uint64, error) { return v, err }
-	}
-	noFcaps := fcaps(0, errors.New("no xattr"))
-	const launcherPath = "/usr/local/lib/harness/worker-setpriv"
+	sockYes := func(string) bool { return true }
+	sockNo := func(string) bool { return false }
+	const sock = "/run/harness/launch.sock"
 	platform := map[string]string{"PRIVASYS_MANAGER_URL": "http://10.88.0.1:9443"}
-	proxyPlatform := map[string]string{"PRIVASYS_MANAGER_URL": "http://10.88.0.1:9443", "HARNESS_WORKER_LAUNCHER": launcherPath}
+	proxyPlatform := map[string]string{"PRIVASYS_MANAGER_URL": "http://10.88.0.1:9443", "HARNESS_WORKER_LAUNCH_SOCKET": sock}
 	tokenOnly := map[string]string{"PRIVASYS_CONTAINER_TOKEN": "t"}
 	uidsOff := map[string]string{"PRIVASYS_MANAGER_URL": "http://10.88.0.1:9443", "HARNESS_WORKER_UIDS": "0"}
 
@@ -120,38 +115,33 @@ func TestDecideWorkerMode(t *testing.T) {
 		name                           string
 		m                              workerMode
 		useUIDs, refused, fatal, onPlt bool
-		launcher                       string
+		launcher, socket               string
 	}{
 		// Root: plain setpriv inherits root's set, which must hold all seven.
-		{"platform, root, all caps", decideWorkerMode(env(platform), caps(allCaps, nil), found, root, noFcaps), true, false, false, true, "/usr/bin/setpriv"},
-		{"platform by token alone", decideWorkerMode(env(tokenOnly), caps(allCaps, nil), found, root, noFcaps), true, false, false, true, "/usr/bin/setpriv"},
-		{"platform ignores HARNESS_WORKER_UIDS=0", decideWorkerMode(env(uidsOff), caps(allCaps, nil), found, root, noFcaps), true, false, false, true, "/usr/bin/setpriv"},
-		{"platform, root, setpriv missing", decideWorkerMode(env(platform), caps(allCaps, nil), notFound, root, noFcaps), false, false, true, true, ""},
-		{"platform, root, no CAP_SETUID", decideWorkerMode(env(platform), caps(allCaps&^(1<<capSetuid), nil), found, root, noFcaps), false, true, false, true, ""},
-		{"platform, root, no CAP_SETGID", decideWorkerMode(env(platform), caps(allCaps&^(1<<capSetgid), nil), found, root, noFcaps), false, true, false, true, ""},
-		{"platform, root, no CAP_SETPCAP", decideWorkerMode(env(platform), caps(allCaps&^(1<<capSetpcap), nil), found, root, noFcaps), false, true, false, true, ""},
-		{"platform, root, no CAP_KILL", decideWorkerMode(env(platform), caps(allCaps&^(1<<capKill), nil), found, root, noFcaps), false, true, false, true, ""},
-		{"platform, caps unreadable", decideWorkerMode(env(platform), caps(0, errors.New("no proc")), found, root, noFcaps), false, true, false, true, ""},
-		// harness-proxy (9400): its own four caps and the three launch caps
-		// (under no_new_privs the launcher's file caps apply only where this
-		// process holds them), and the launcher's file caps.
-		{"platform, proxy uid, launcher with caps", decideWorkerMode(env(proxyPlatform), caps(allCaps, nil), found, proxyUID, fcaps(launch, nil)), true, false, false, true, launcherPath},
-		{"platform, proxy uid, own caps only (the 12-17 outage)", decideWorkerMode(env(proxyPlatform), caps(own, nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
-		{"platform, proxy uid, no CAP_SETUID", decideWorkerMode(env(proxyPlatform), caps(allCaps&^(1<<capSetuid), nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
-		{"platform, proxy uid, no launcher named", decideWorkerMode(env(platform), caps(allCaps, nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
-		{"platform, proxy uid, launcher missing", decideWorkerMode(env(proxyPlatform), caps(allCaps, nil), notFound, proxyUID, fcaps(launch, nil)), false, false, true, true, ""},
-		{"platform, proxy uid, launcher without file caps", decideWorkerMode(env(proxyPlatform), caps(allCaps, nil), found, proxyUID, noFcaps), false, true, false, true, ""},
-		{"platform, proxy uid, launcher lacks setpcap", decideWorkerMode(env(proxyPlatform), caps(allCaps, nil), found, proxyUID, fcaps(launch&^(1<<capSetpcap), nil)), false, true, false, true, ""},
-		{"platform, proxy uid, no CAP_DAC_OVERRIDE", decideWorkerMode(env(proxyPlatform), caps(allCaps&^(1<<capDacOverride), nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
-		{"platform, proxy uid, no CAP_CHOWN", decideWorkerMode(env(proxyPlatform), caps(allCaps&^(1<<capChown), nil), found, proxyUID, fcaps(launch, nil)), false, true, false, true, ""},
-		// The old trap: a non-root process holding setuid in CapEff, launching
-		// plain setpriv, would lose it at execve. Without a launcher: refused.
-		{"platform, non-root with all caps but plain setpriv", decideWorkerMode(env(platform), caps(allCaps, nil), found, proxyUID, noFcaps), false, true, false, true, ""},
+		{"platform, root, all caps", decideWorkerMode(env(platform), caps(rootSet, rootSet, nil), found, root, sockNo), true, false, false, true, "/usr/bin/setpriv", ""},
+		{"platform by token alone", decideWorkerMode(env(tokenOnly), caps(rootSet, rootSet, nil), found, root, sockNo), true, false, false, true, "/usr/bin/setpriv", ""},
+		{"platform ignores HARNESS_WORKER_UIDS=0", decideWorkerMode(env(uidsOff), caps(rootSet, rootSet, nil), found, root, sockNo), true, false, false, true, "/usr/bin/setpriv", ""},
+		{"platform, root, setpriv missing", decideWorkerMode(env(platform), caps(rootSet, rootSet, nil), notFound, root, sockNo), false, false, true, true, "", ""},
+		{"platform, root, no CAP_SETUID", decideWorkerMode(env(platform), caps(rootSet&^(1<<capSetuid), rootSet, nil), found, root, sockNo), false, true, false, true, "", ""},
+		{"platform, root, no CAP_SETPCAP", decideWorkerMode(env(platform), caps(rootSet&^(1<<capSetpcap), rootSet, nil), found, root, sockNo), false, true, false, true, "", ""},
+		{"platform, root, no CAP_KILL", decideWorkerMode(env(platform), caps(rootSet&^(1<<capKill), rootSet, nil), found, root, sockNo), false, true, false, true, "", ""},
+		{"platform, caps unreadable", decideWorkerMode(env(platform), caps(0, 0, errors.New("no proc")), found, root, sockNo), false, true, false, true, "", ""},
+		// harness-proxy (9400): the root launcher starts workers, and this
+		// process holds its own three and no set*id capability at all.
+		{"platform, proxy uid, launcher socket", decideWorkerMode(env(proxyPlatform), caps(own, own, nil), found, proxyUID, sockYes), true, false, false, true, "", sock},
+		{"platform, proxy uid, no socket named", decideWorkerMode(env(platform), caps(own, own, nil), found, proxyUID, sockYes), false, true, false, true, "", ""},
+		{"platform, proxy uid, socket not there", decideWorkerMode(env(proxyPlatform), caps(own, own, nil), found, proxyUID, sockNo), false, true, false, true, "", ""},
+		// v63's layout (the proxy carrying the launch caps) is refused now,
+		// effective or only permitted.
+		{"platform, proxy uid, set*id effective (v63)", decideWorkerMode(env(proxyPlatform), caps(own|launch, own|launch, nil), found, proxyUID, sockYes), false, true, false, true, "", ""},
+		{"platform, proxy uid, setuid permitted only", decideWorkerMode(env(proxyPlatform), caps(own, own|1<<capSetuid, nil), found, proxyUID, sockYes), false, true, false, true, "", ""},
+		{"platform, proxy uid, no CAP_DAC_OVERRIDE", decideWorkerMode(env(proxyPlatform), caps(own&^(1<<capDacOverride), own, nil), found, proxyUID, sockYes), false, true, false, true, "", ""},
+		{"platform, proxy uid, no CAP_CHOWN", decideWorkerMode(env(proxyPlatform), caps(own&^(1<<capChown), own, nil), found, proxyUID, sockYes), false, true, false, true, "", ""},
 		// Off the platform, the old rule.
-		{"off platform, root", decideWorkerMode(env(nil), caps(0, nil), found, root, noFcaps), true, false, false, false, "setpriv"},
-		{"off platform, uids off", decideWorkerMode(env(map[string]string{"HARNESS_WORKER_UIDS": "0"}), caps(0, nil), found, root, noFcaps), false, false, false, false, "setpriv"},
-		{"off platform, non-root", decideWorkerMode(env(nil), caps(0, nil), found, proxyUID, noFcaps), false, false, false, false, "setpriv"},
-		{"off platform, no setpriv", decideWorkerMode(env(nil), caps(0, nil), notFound, root, noFcaps), false, false, false, false, "setpriv"},
+		{"off platform, root", decideWorkerMode(env(nil), caps(0, 0, nil), found, root, sockNo), true, false, false, false, "setpriv", ""},
+		{"off platform, uids off", decideWorkerMode(env(map[string]string{"HARNESS_WORKER_UIDS": "0"}), caps(0, 0, nil), found, root, sockNo), false, false, false, false, "setpriv", ""},
+		{"off platform, non-root", decideWorkerMode(env(nil), caps(0, 0, nil), found, proxyUID, sockNo), false, false, false, false, "setpriv", ""},
+		{"off platform, no setpriv", decideWorkerMode(env(nil), caps(0, 0, nil), notFound, root, sockNo), false, false, false, false, "setpriv", ""},
 	}
 	launcher := testLauncher(t)
 	for _, c := range cases {
@@ -161,10 +151,12 @@ func TestDecideWorkerMode(t *testing.T) {
 		if c.launcher != "" && c.m.launcher != c.launcher {
 			t.Errorf("%s: launcher %q, want %q", c.name, c.m.launcher, c.launcher)
 		}
-		// Whatever the cause, a platform mode that cannot confine never
-		// yields a bare node command line, and one that can starts through
-		// its launcher.
-		if c.m.platform && c.m.fatal == "" {
+		if c.m.socket != c.socket {
+			t.Errorf("%s: socket %q, want %q", c.name, c.m.socket, c.socket)
+		}
+		// A platform mode that cannot confine never yields a bare node
+		// command line.
+		if c.m.platform && c.m.fatal == "" && c.m.socket == "" {
 			argv, err := workerArgv(&Worker{UID: 10001, Dir: "/x"}, []string{"node", "bin.js"}, launcher, c.m)
 			if err == nil && argv[0] != c.m.launcher {
 				t.Errorf("%s: started through %q, want %q", c.name, argv[0], c.m.launcher)
@@ -176,48 +168,58 @@ func TestDecideWorkerMode(t *testing.T) {
 	}
 }
 
-func TestParseFileCaps(t *testing.T) {
-	le := func(vs ...uint32) []byte {
-		out := make([]byte, 0, 4*len(vs))
-		for _, v := range vs {
-			out = append(out, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
+func TestParseCaps(t *testing.T) {
+	status := "Name:\tegress-proxy\nCapInh:\t0000000000000000\nCapPrm:\t000000000000000b\nCapEff:\t00000000a80425fb\n"
+	eff, prm, err := parseCaps(bufio.NewScanner(strings.NewReader(status)))
+	if err != nil || eff != 0xa80425fb || prm != 0xb {
+		t.Fatalf("got %x %x, %v", eff, prm, err)
+	}
+	// The stock container set measured on 2026-09-06 carries all three.
+	for _, b := range []uint{capSetuid, capSetgid, capSetpcap} {
+		if eff&(1<<b) == 0 {
+			t.Errorf("bit %d missing from the measured set", b)
 		}
-		return out
 	}
-	const launch = uint32(1)<<capSetuid | 1<<capSetgid | 1<<capSetpcap
-	// What setcap 'cap_setuid,cap_setgid,cap_setpcap=ep' writes (revision 2).
-	got, err := parseFileCaps(le(vfsCapRevision2|vfsCapFlagsEffect, launch, 0, 0, 0))
-	if err != nil || got != uint64(launch) {
-		t.Fatalf("revision 2: %x, %v", got, err)
-	}
-	// Revision 3 (namespaced root id) reads the same.
-	if got, err := parseFileCaps(le(vfsCapRevision3|vfsCapFlagsEffect, launch, 0, 0, 0, 0)); err != nil || got != uint64(launch) {
-		t.Fatalf("revision 3: %x, %v", got, err)
-	}
-	// Permitted but not effective: refused.
-	if _, err := parseFileCaps(le(vfsCapRevision2, launch, 0, 0, 0)); err == nil {
-		t.Error("caps without the effective flag must be refused")
-	}
-	for name, raw := range map[string][]byte{"empty": nil, "short": le(vfsCapRevision2 | vfsCapFlagsEffect), "unknown revision": le(0x09000001, launch, 0, 0, 0)} {
-		if _, err := parseFileCaps(raw); err == nil {
+	for name, s := range map[string]string{"no CapEff": "CapPrm:\t0\n", "no CapPrm": "CapEff:\t0\n", "neither": "Name:\tx\n"} {
+		if _, _, err := parseCaps(bufio.NewScanner(strings.NewReader(s))); err == nil {
 			t.Errorf("%s: want an error", name)
 		}
 	}
 }
 
-func TestParseCapEff(t *testing.T) {
-	status := "Name:\tegress-proxy\nCapInh:\t0000000000000000\nCapPrm:\t00000000a80425fb\nCapEff:\t00000000a80425fb\n"
-	v, err := parseCapEff(bufio.NewScanner(strings.NewReader(status)))
-	if err != nil || v != 0xa80425fb {
-		t.Fatalf("got %x, %v", v, err)
+// The proxy's roots and the launcher's must be the same paths, or a worker
+// is refused before the launcher is asked.
+func TestLaunchRequestMatchesTheLauncherLayout(t *testing.T) {
+	m := &WorkerManager{}
+	key := "0123456789abcdef"
+	scratch := func() *Worker {
+		return &Worker{Key: key, UID: 10001, Token: strings.Repeat("a", 48), Ingress: strings.Repeat("b", 48),
+			Dir: "/var/tmp/privasys-users/" + key, Workspace: "/var/tmp/privasys-users/" + key + "/workspace",
+			Home: "/var/tmp/privasys-users/" + key + "/dsh-home", Sessions: "/dev/shm/privasys-users/" + key + "/sessions",
+			Skills: "/dev/shm/privasys-users/" + key + "/skills"}
 	}
-	// The stock container set measured on 2026-09-06 carries all three.
-	for _, b := range []uint{capSetuid, capSetgid, capSetpcap} {
-		if v&(1<<b) == 0 {
-			t.Errorf("bit %d missing from the measured set", b)
-		}
+	w := scratch()
+	t.Setenv("HARNESS_USERS_DIR", "")
+	t.Setenv("HARNESS_SESSIONS_TMPFS", "")
+	req, err := m.launchRequest(w, "dsh")
+	if err != nil || req.Holder != "" || req.Bearer != w.Token {
+		t.Fatalf("scratch worker: %+v %v", req, err)
 	}
-	if _, err := parseCapEff(bufio.NewScanner(strings.NewReader("Name:\tx\n"))); err == nil {
-		t.Error("a status without CapEff must be an error")
+	h := "8cf2ba3ef96c1bc94d009901f279358d"
+	hw := scratch()
+	hw.holder = true
+	hw.Dir, hw.Workspace, hw.Home = "/data/holders/"+h, "/data/holders/"+h+"/workspace", "/data/holders/"+h+"/dsh-home"
+	hw.Sessions, hw.Skills = "/data/holders/"+h+"/sessions", "/data/holders/"+h+"/skills"
+	if req, err := m.launchRequest(hw, "dsh"); err != nil || req.Holder != h {
+		t.Fatalf("holder worker: %+v %v", req, err)
+	}
+	drift := scratch()
+	drift.Sessions = "/tmp/elsewhere"
+	if _, err := m.launchRequest(drift, "dsh"); err == nil {
+		t.Fatal("a worker whose roots differ from the launcher's was not refused")
+	}
+	pre, err := m.launchRequest(w, "preflight")
+	if err != nil || pre.Bearer != "" || pre.Ingress != "" {
+		t.Fatalf("a preflight request carried tokens: %+v %v", pre, err)
 	}
 }

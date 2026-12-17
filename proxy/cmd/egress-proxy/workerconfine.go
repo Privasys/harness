@@ -25,8 +25,9 @@ var workerDevices = []string{"/dev/null", "/dev/ptmx", "/dev/pts", "/dev/tty"}
 
 // Capability bits (linux/capability.h). The worker launch needs setgid and
 // setuid to become the worker's ids and setpcap to empty its bounding set.
-// The proxy itself needs chown, dac_override, fowner and kill for what it
-// does to the workers' trees and processes, which belong to other uids.
+// The proxy needs chown, dac_override and fowner for what it does to the
+// workers' trees, which belong to other uids; as root it also signals the
+// workers itself (kill), which under the launcher is the launcher's.
 const (
 	capChown       = 0
 	capDacOverride = 1
@@ -44,7 +45,8 @@ type capBit struct {
 
 var (
 	launchCaps = []capBit{{capSetuid, "CAP_SETUID"}, {capSetgid, "CAP_SETGID"}, {capSetpcap, "CAP_SETPCAP"}}
-	proxyCaps  = []capBit{{capChown, "CAP_CHOWN"}, {capDacOverride, "CAP_DAC_OVERRIDE"}, {capFowner, "CAP_FOWNER"}, {capKill, "CAP_KILL"}}
+	proxyCaps  = []capBit{{capChown, "CAP_CHOWN"}, {capDacOverride, "CAP_DAC_OVERRIDE"}, {capFowner, "CAP_FOWNER"}}
+	rootCaps   = append(append([]capBit{}, proxyCaps...), capBit{capKill, "CAP_KILL"})
 )
 
 // missingCaps names the bits of want that set lacks.
@@ -62,13 +64,15 @@ func missingCaps(set uint64, want []capBit) []string {
 type workerMode struct {
 	// platform: the enclave runtime handed this process its coordinates.
 	platform bool
-	// useUIDs: each worker runs as its own uid, confined (workerArgv).
+	// useUIDs: each worker runs as its own uid, confined.
 	useUIDs bool
-	// launcher is the setpriv that starts each worker: plain setpriv when
-	// this process is root, or the image's file-capable copy when it is not
-	// (HARNESS_WORKER_LAUNCHER), since a non-root process's capabilities do
-	// not survive execve.
+	// launcher is the setpriv this process runs for each worker when it is
+	// root (the old layout and a laptop).
 	launcher string
+	// socket is the root worker launcher's socket (cmd/worker-launcher) when
+	// this process is not root: the launcher then starts every worker, and
+	// this process holds no set*id capability at all.
+	socket string
 	// refused, on the platform: workers cannot be confined, so none starts.
 	refused string
 	// fatal, on the platform: the proxy must not run at all.
@@ -77,97 +81,119 @@ type workerMode struct {
 
 // decideWorkerMode reads the environment and the capabilities that matter.
 // On the platform there is no switch that turns confinement off:
-// HARNESS_WORKER_UIDS is ignored, a missing launcher is fatal, and without
-// the capabilities to start a worker as its own uid with nothing left to it,
-// every worker is refused instead of started bare.
+// HARNESS_WORKER_UIDS is ignored, a missing launcher is fatal, and a worker
+// that could not be started confined is refused instead of started bare.
 //
-// Which capabilities, depends on this process's uid, because of how execve
-// treats them. As root (the old layout), the launcher is plain setpriv, which
-// inherits root's set, so this process must hold setuid, setgid and setpcap.
-// As harness-proxy (uid 9400, the layout for proxy-only egress), plain
-// setpriv would start with none, so the launcher must be the image's copy
-// that carries those three as file capabilities (fileCaps reads them). This
-// process must hold them as well, beside its own (chown, dac_override, fowner
-// and kill): under the platform's no_new_privs, execve grants a file
-// capability only where the caller already holds it.
+// As root (the old layout), this process runs plain setpriv for each worker,
+// which inherits root's set, so it must hold setuid, setgid and setpcap
+// beside its own. As harness-proxy (uid 9400, the layout for proxy-only
+// egress), the root launcher starts workers (HARNESS_WORKER_LAUNCH_SOCKET),
+// and this process must hold NO set*id capability, effective or permitted:
+// one that shows up (an image that gave the proxy file caps again, as v63
+// had to) refuses every worker, so it is seen at boot. Its own are chown,
+// dac_override and fowner, for the workers' trees.
 //
 // Off the platform (a laptop) the old rule stands: per-user uids only as
 // root with setpriv, and HARNESS_WORKER_UIDS=0 turns them off.
-func decideWorkerMode(getenv func(string) string, capEff func() (uint64, error),
+func decideWorkerMode(getenv func(string) string, caps func() (eff, prm uint64, err error),
 	lookPath func(string) (string, error), getuid func() int,
-	fileCaps func(string) (uint64, error)) workerMode {
+	isSocket func(string) bool) workerMode {
 	platform := platformEnv(getenv)
 	if !platform {
 		_, setprivErr := lookPath("setpriv")
 		return workerMode{useUIDs: getenv("HARNESS_WORKER_UIDS") != "0" && getuid() == 0 && setprivErr == nil, launcher: "setpriv"}
 	}
 	m := workerMode{platform: true}
-	root := getuid() == 0
-	name := "setpriv"
-	if !root {
-		name = getenv("HARNESS_WORKER_LAUNCHER")
-		if name == "" {
-			m.refused = "this process is not root and HARNESS_WORKER_LAUNCHER names no file-capable launcher, so a worker could not be given its own uid"
-			return m
-		}
-	}
-	path, err := lookPath(name)
-	if err != nil {
-		m.fatal = name + " is missing, so no worker could be confined; the image is broken"
-		return m
-	}
-	m.launcher = path
-	caps, err := capEff()
+	eff, prm, err := caps()
 	if err != nil {
 		m.refused = fmt.Sprintf("this process's capabilities cannot be read (%v)", err)
 		return m
 	}
-	// Root or not, this process holds the launch caps too. As root, plain
-	// setpriv inherits them. As harness-proxy, the platform's containers run
-	// with no_new_privs, and under it execve grants the launcher's file
-	// capabilities only where this process already holds them (2026-12-17:
-	// without them, every worker start failed with setresuid EPERM).
-	need := append(append([]capBit{}, launchCaps...), proxyCaps...)
-	if missing := missingCaps(caps, need); len(missing) > 0 {
-		m.refused = "this process lacks " + strings.Join(missing, ", ") + ", so a worker could not be started as its own uid and tended"
+	if getuid() == 0 {
+		path, err := lookPath("setpriv")
+		if err != nil {
+			m.fatal = "setpriv is missing, so no worker could be confined; the image is broken"
+			return m
+		}
+		m.launcher = path
+		need := append(append([]capBit{}, launchCaps...), rootCaps...)
+		if missing := missingCaps(eff, need); len(missing) > 0 {
+			m.refused = "this process lacks " + strings.Join(missing, ", ") + ", so a worker could not be started as its own uid and tended"
+			return m
+		}
+		m.useUIDs = true
 		return m
 	}
-	if !root {
-		fc, err := fileCaps(path)
-		if err != nil {
-			m.refused = fmt.Sprintf("the launcher %s carries no usable file capabilities (%v)", path, err)
-			return m
-		}
-		if missing := missingCaps(fc, launchCaps); len(missing) > 0 {
-			m.refused = "the launcher " + path + " lacks " + strings.Join(missing, ", ") + ", so a worker could not be given its own uid and an empty capability set"
-			return m
-		}
+	sock := getenv("HARNESS_WORKER_LAUNCH_SOCKET")
+	if sock == "" || !isSocket(sock) {
+		m.refused = "this process is not root and no worker launcher socket is there (HARNESS_WORKER_LAUNCH_SOCKET), so a worker could not be given its own uid"
+		return m
 	}
+	if held := heldCaps(eff|prm, launchCaps); len(held) > 0 {
+		m.refused = "this process holds " + strings.Join(held, ", ") + "; the proxy must hold no set*id capability, workers are the root launcher's to start"
+		return m
+	}
+	if missing := missingCaps(eff, proxyCaps); len(missing) > 0 {
+		m.refused = "this process lacks " + strings.Join(missing, ", ") + ", so a worker's trees could not be laid out and tended"
+		return m
+	}
+	m.socket = sock
 	m.useUIDs = true
 	return m
 }
 
-// readCapEff is this process's effective capability set, from
-// /proc/self/status.
-func readCapEff() (uint64, error) {
-	f, err := os.Open("/proc/self/status")
-	if err != nil {
-		return 0, err
+// heldCaps names the bits of want that set holds.
+func heldCaps(set uint64, want []capBit) []string {
+	var held []string
+	for _, c := range want {
+		if set&(1<<c.bit) != 0 {
+			held = append(held, c.name)
+		}
 	}
-	defer f.Close()
-	return parseCapEff(bufio.NewScanner(f))
+	return held
 }
 
-func parseCapEff(sc *bufio.Scanner) (uint64, error) {
+// readCaps is this process's effective and permitted capability sets, from
+// /proc/self/status.
+func readCaps() (eff, prm uint64, err error) {
+	f, err := os.Open("/proc/self/status")
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	return parseCaps(bufio.NewScanner(f))
+}
+
+func parseCaps(sc *bufio.Scanner) (eff, prm uint64, err error) {
+	var gotEff, gotPrm bool
 	for sc.Scan() {
-		if v, ok := strings.CutPrefix(sc.Text(), "CapEff:"); ok {
-			return strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+		line := sc.Text()
+		if v, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			if eff, err = strconv.ParseUint(strings.TrimSpace(v), 16, 64); err != nil {
+				return 0, 0, err
+			}
+			gotEff = true
+		}
+		if v, ok := strings.CutPrefix(line, "CapPrm:"); ok {
+			if prm, err = strconv.ParseUint(strings.TrimSpace(v), 16, 64); err != nil {
+				return 0, 0, err
+			}
+			gotPrm = true
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return 0, errors.New("no CapEff line")
+	if !gotEff || !gotPrm {
+		return 0, 0, errors.New("no CapEff or CapPrm line")
+	}
+	return eff, prm, nil
+}
+
+// isSocket reports whether p is a socket (not followed through a link).
+func isSocket(p string) bool {
+	fi, err := os.Lstat(p)
+	return err == nil && fi.Mode()&os.ModeSocket != 0
 }
 
 // workerArgv is the whole worker's command line for prog (the program and
