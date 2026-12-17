@@ -114,6 +114,7 @@ func newPickFixture(t *testing.T) *pickFixture {
 		driveHost:   strings.TrimPrefix(srv.URL, "https://"),
 		appID:       "be129fce-28d7-40bf-85d0-44a94a78ed43",
 		signer:      d.signer,
+		enabled:     true,
 		holderToken: func(sub string) (string, error) { return testHolderToken, nil },
 		worker: func(sub string) *Worker {
 			if sub == "alice" {

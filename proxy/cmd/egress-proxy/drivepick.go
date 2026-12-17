@@ -53,6 +53,8 @@ type drivePicker struct {
 	driveHost string
 	appID     string
 	signer    capability.Signer
+	// enabled is HARNESS_DRIVE_PICK=1: on only once Drive serves its picker.
+	enabled bool
 	// holderToken mints the holder's own capability token for X-Drive-Holder-Grant.
 	holderToken func(sub string) (string, error)
 	// worker is the holder's running worker, nil when none.
@@ -70,7 +72,9 @@ func registerDrivePickAPI(mux *http.ServeMux, p *drivePicker) {
 		if pickSubject(w, r) == "" {
 			return
 		}
-		ok := p.driveHost != "" && p.appID != "" && p.signer != nil
+		// HARNESS_DRIVE_PICK=1 turns the feature on once Drive serves its
+		// picker; until then the shell draws no button.
+		ok := p.enabled && p.driveHost != "" && p.appID != "" && p.signer != nil
 		out := map[string]any{"available": ok}
 		if ok {
 			out["drive_origin"] = "https://" + p.driveHost
@@ -420,6 +424,7 @@ func newDrivePicker(client *http.Client, driveHost string, storage *capability.B
 		client:    client,
 		driveHost: driveHost,
 		appID:     os.Getenv("HARNESS_APP_ID"),
+		enabled:   os.Getenv("HARNESS_DRIVE_PICK") == "1",
 		now:       time.Now,
 		worker: func(sub string) *Worker {
 			if workerMgr == nil {

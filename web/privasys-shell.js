@@ -781,7 +781,14 @@ function installDrivePick(sealedFetch) {
         }
     }
 
-    /** @type {any} */ (window).__PRIVASYS_DRIVE_PICK__ = Object.freeze({ open, save });
+    // The controls are drawn only where the hook exists, so it is installed
+    // only once the proxy says the picker is on for this deployment: no
+    // button that can only fail.
+    void loadConfig().then((cfg) => {
+        if (cfg && cfg.available === true) {
+            /** @type {any} */ (window).__PRIVASYS_DRIVE_PICK__ = Object.freeze({ open, save });
+        }
+    });
 }
 
 // A short notice in the shell's own layer, as text only.
