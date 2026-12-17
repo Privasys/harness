@@ -375,7 +375,11 @@ COPY --from=proxy-builder /egress-proxy /usr/local/bin/egress-proxy
 # loses its capabilities across execve, so those three sit on a separate copy
 # of setpriv that only root and the harness-proxy group can execute (0750):
 # a worker (other uid, groups cleared, no_new_privs, empty bounding set) can
-# neither run it nor gain from it. libcap2-bin is needed only to set these and
+# neither run it nor gain from it. The proxy binary is 0750 root:harness-proxy
+# for the same reason: a worker uid cannot exec it, so its file capabilities
+# are out of reach even before no_new_privs would void them (defence in
+# depth). Nothing may set no_new_privs before the proxy's own exec, or its
+# file capabilities would not apply. libcap2-bin is needed only to set these and
 # is purged in the same layer; the build fails if either set is missing.
 RUN apt-get update && apt-get install -y --no-install-recommends libcap2-bin \
  && install -d -m 0755 /usr/local/lib/harness \
@@ -485,7 +489,16 @@ LABEL org.privasys.static-unsealed-prefixes="/,/assets/,/privasys/,/plugins/,/fa
 # resources.go), so the declaration is the only place a resource is named.
 ARG HARNESS_RESOURCES='[{"kind":"storage.folder","name":"storage","label":"Harness","permissions":["read","write","delete"]},{"kind":"files.ai","name":"knowledge","label":"Your Drive knowledge","permissions":["read"]},{"kind":"app_storage","name":"holders","label":"Your working files","permissions":["read","write"],"options":{"unattended":true}},{"kind":"mail.mailbox","name":"mailbox","label":"Mail Connector","permissions":["read","write"]},{"kind":"calendar.events","name":"calendar","label":"Calendar Connector","permissions":["read","write"]},{"kind":"files.cloud","name":"files","label":"Files Connector","permissions":["read","write"]},{"kind":"meeting.transcripts","name":"meetings","label":"Meetings Connector","permissions":["read"]}]'
 ENV HARNESS_RESOURCES=${HARNESS_RESOURCES}
-LABEL org.privasys.manifest="{\"tools\":[],\"resources\":${HARNESS_RESOURCES}}"
+# The runtime's egress mode for this container, in the attested manifest (a
+# new version re-reads the manifest from this label, so it lives here, and a
+# brand build of this Dockerfile carries it too). proxy-only: only the
+# proxy's uid (9400, harness-proxy) may open sockets that leave the
+# container; root, the workers and everything they start go through it. The
+# boot smoke expects the same mode and reports FAIL if a worker uid's own
+# socket still reaches out.
+ARG HARNESS_EGRESS=proxy-only
+ENV HARNESS_EGRESS_EXPECT=${HARNESS_EGRESS}
+LABEL org.privasys.manifest="{\"tools\":[],\"resources\":${HARNESS_RESOURCES},\"network\":{\"egress\":\"${HARNESS_EGRESS}\",\"proxy_uid\":9400}}"
 # Link the GHCR package to this repo so its Actions inherit write access
 # (avoids a personal access token — the package is published by CI).
 LABEL org.opencontainers.image.source="https://github.com/Privasys/attested-harness"
