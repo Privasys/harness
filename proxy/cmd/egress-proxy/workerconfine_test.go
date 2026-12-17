@@ -223,3 +223,13 @@ func TestLaunchRequestMatchesTheLauncherLayout(t *testing.T) {
 		t.Fatalf("a preflight request carried tokens: %+v %v", pre, err)
 	}
 }
+
+func TestStatusField(t *testing.T) {
+	status := "Name:\tegress-proxy\nNoNewPrivs:\t1\nSeccomp:\t2\n"
+	if v := statusField(bufio.NewScanner(strings.NewReader(status)), "NoNewPrivs"); v != "1" {
+		t.Fatalf("NoNewPrivs = %q", v)
+	}
+	if v := statusField(bufio.NewScanner(strings.NewReader(status)), "CapAmb"); v != "?" {
+		t.Fatalf("absent field = %q", v)
+	}
+}

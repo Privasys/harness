@@ -170,6 +170,13 @@ func newWorkerManager(cfg config, broker *capability.Broker, client *http.Client
 	// How workers are started, and whether they may start at all
 	// (workerconfine.go). On the platform a worker that cannot be confined is
 	// never started bare.
+	// What this process actually holds, on every boot: the capability sets
+	// and no_new_privs, read from the kernel, not from the image.
+	if eff, prm, err := readCaps(); err == nil {
+		log.Printf("[workers] this process: uid %d CapEff=%016x CapPrm=%016x NoNewPrivs=%s", os.Getuid(), eff, prm, readStatusField("NoNewPrivs"))
+	} else {
+		log.Printf("[workers] this process's capabilities cannot be read: %v", err)
+	}
 	mode := decideWorkerMode(os.Getenv, readCaps, exec.LookPath, os.Getuid, isSocket)
 	if mode.fatal != "" {
 		log.Fatalf("[workers] FATAL: %s", mode.fatal)

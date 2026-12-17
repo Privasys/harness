@@ -190,6 +190,25 @@ func parseCaps(sc *bufio.Scanner) (eff, prm uint64, err error) {
 	return eff, prm, nil
 }
 
+// readStatusField is one field of /proc/self/status, or "?" when absent.
+func readStatusField(name string) string {
+	f, err := os.Open("/proc/self/status")
+	if err != nil {
+		return "?"
+	}
+	defer f.Close()
+	return statusField(bufio.NewScanner(f), name)
+}
+
+func statusField(sc *bufio.Scanner, name string) string {
+	for sc.Scan() {
+		if v, ok := strings.CutPrefix(sc.Text(), name+":"); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return "?"
+}
+
 // isSocket reports whether p is a socket (not followed through a link).
 func isSocket(p string) bool {
 	fi, err := os.Lstat(p)
