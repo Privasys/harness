@@ -38,6 +38,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -687,8 +688,12 @@ func refreshProfiles(src, dst string) error {
 	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return err
 	}
-	if out, err := exec.Command("cp", "-a", src+"/.", dst+"/").CombinedOutput(); err != nil {
-		return fmt.Errorf("copy %s: %s (%v)", src, strings.TrimSpace(string(out)), err)
+	// The copy runs in this process, never in a cp child: the proxy holds
+	// dac_override as a FILE capability, which an exec'd cp does not inherit,
+	// and the worker's home is 0700 under the worker's uid (2026-12-17, every
+	// restart after the first refused with EACCES).
+	if err := copyTree(src, dst); err != nil {
+		return fmt.Errorf("copy %s: %w", src, err)
 	}
 	var offered map[string]bool
 	if raw, err := os.ReadFile(envOr("HARNESS_PROFILE_PATCH", "/app/profile.cordis.yml")); err == nil {
@@ -715,6 +720,96 @@ func refreshProfiles(src, dst string) error {
 		}
 	}
 	return nil
+}
+
+// copyTree copies the measured tree src into the empty directory dst: modes,
+// symlinks (as links, never followed) and modification times, like cp -a
+// less the ownership (chownTree hands the tree to the worker after). Every
+// write goes through an os.Root on dst, so a link planted inside dst cannot
+// carry a write made with this process's capabilities out of it.
+func copyTree(src, dst string) error {
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	type stamp struct {
+		rel  string
+		mode fs.FileMode
+		mod  time.Time
+	}
+	var dirs []stamp
+	err = filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			if rel != "." {
+				if err := root.Mkdir(rel, 0o700); err != nil {
+					return err
+				}
+			}
+			dirs = append(dirs, stamp{rel, info.Mode().Perm(), info.ModTime()})
+		case info.Mode()&fs.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return root.Symlink(target, rel)
+		case info.Mode().IsRegular():
+			return copyFileInto(root, path, rel, info)
+		default:
+			return fmt.Errorf("%s: not a file, directory or link", rel)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// Directory modes and times last, deepest first: a read-only directory
+	// must be filled before it is closed, and each write moves its time.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := root.Chmod(dirs[i].rel, dirs[i].mode); err != nil {
+			return err
+		}
+		if err := root.Chtimes(dirs[i].rel, dirs[i].mod, dirs[i].mod); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyFileInto(root *os.Root, path, rel string, info fs.FileInfo) error {
+	in, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Chmod(info.Mode().Perm()); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return root.Chtimes(rel, info.ModTime(), info.ModTime())
 }
 
 // chownTree hands a tree to the worker's uid. The first failure is returned
