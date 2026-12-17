@@ -41,7 +41,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -166,12 +165,15 @@ func newWorkerManager(cfg config, broker *capability.Broker, client *http.Client
 	// How workers are started, and whether they may start at all
 	// (workerconfine.go). On the platform a worker that cannot be confined is
 	// never started bare.
-	mode := decideWorkerMode(os.Getenv, readCapEff, exec.LookPath, os.Getuid)
+	mode := decideWorkerMode(os.Getenv, readCapEff, exec.LookPath, os.Getuid, readFileCaps)
 	if mode.fatal != "" {
 		log.Fatalf("[workers] FATAL: %s", mode.fatal)
 	}
 	if mode.refused != "" {
 		log.Printf("[workers] REFUSED: %s; no worker will start until this is fixed", mode.refused)
+	}
+	if mode.useUIDs {
+		log.Printf("[workers] workers start through %s (this process: uid %d)", mode.launcher, os.Getuid())
 	}
 	useUIDs := mode.useUIDs
 	return &WorkerManager{
@@ -814,20 +816,21 @@ func (m *WorkerManager) command(w *Worker) (*exec.Cmd, error) {
 	// uv_os_get_passwd ENOENT).
 	env["SHELL"] = "/bin/bash"
 	// The governed fast path for the worker's shell: every child inherits
-	// these. Loopback and the enclave manager stay direct (the manager sits
-	// on the gateway IP, not loopback). Set here rather than inherited: the
-	// proxy's own environment must never route through itself.
+	// these. Only loopback stays direct. The enclave manager is not on the
+	// list: a worker never calls it (only this process does, with Proxy:nil),
+	// and under proxy-only egress a direct dial from a worker uid is dropped
+	// anyway. Set here rather than inherited: the proxy's own environment must
+	// never route through itself.
 	if m.cfg.forwardListen != "" {
 		proxyURL := "http://" + m.cfg.forwardListen
 		noProxy := "localhost,127.0.0.1,::1,[::1]"
-		if mgrURL, err := neturl.Parse(os.Getenv("PRIVASYS_MANAGER_URL")); err == nil && mgrURL.Hostname() != "" {
-			noProxy += "," + mgrURL.Hostname()
-		}
 		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
 			env[k] = proxyURL
 		}
 		env["NO_PROXY"], env["no_proxy"] = noProxy, noProxy
 	}
+	delete(env, "PRIVASYS_MANAGER_URL")     // the manager is the proxy's to call, never a worker's
+	delete(env, "HARNESS_WORKER_LAUNCHER")  // nor does a worker need to know how it was started
 	delete(env, "PRIVASYS_CONTAINER_TOKEN") // the runtime's credential is the proxy's, never a worker's
 	delete(env, smokeTokenEnv)              // nor is the boot smoke's
 	delete(env, "HARNESS_WORKERS")

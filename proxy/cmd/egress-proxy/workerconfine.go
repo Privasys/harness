@@ -23,13 +23,40 @@ const defaultLandlockRun = "/dsh/native/system/packages/linux-x64/bin/landlock-r
 // /dev/ptmx and the /dev/pts/N it hands out, and their ioctls from ABI 5).
 var workerDevices = []string{"/dev/null", "/dev/ptmx", "/dev/pts", "/dev/tty"}
 
-// Capability bits (linux/capability.h) the worker launch needs: setgid and
-// setuid to become the worker's ids, setpcap to empty its bounding set.
+// Capability bits (linux/capability.h). The worker launch needs setgid and
+// setuid to become the worker's ids and setpcap to empty its bounding set.
+// The proxy itself needs chown, dac_override, fowner and kill for what it
+// does to the workers' trees and processes, which belong to other uids.
 const (
-	capSetgid  = 6
-	capSetuid  = 7
-	capSetpcap = 8
+	capChown       = 0
+	capDacOverride = 1
+	capFowner      = 3
+	capKill        = 5
+	capSetgid      = 6
+	capSetuid      = 7
+	capSetpcap     = 8
 )
+
+type capBit struct {
+	bit  uint
+	name string
+}
+
+var (
+	launchCaps = []capBit{{capSetuid, "CAP_SETUID"}, {capSetgid, "CAP_SETGID"}, {capSetpcap, "CAP_SETPCAP"}}
+	proxyCaps  = []capBit{{capChown, "CAP_CHOWN"}, {capDacOverride, "CAP_DAC_OVERRIDE"}, {capFowner, "CAP_FOWNER"}, {capKill, "CAP_KILL"}}
+)
+
+// missingCaps names the bits of want that set lacks.
+func missingCaps(set uint64, want []capBit) []string {
+	var missing []string
+	for _, c := range want {
+		if set&(1<<c.bit) == 0 {
+			missing = append(missing, c.name)
+		}
+	}
+	return missing
+}
 
 // workerMode is how workers start, decided once at boot.
 type workerMode struct {
@@ -37,48 +64,80 @@ type workerMode struct {
 	platform bool
 	// useUIDs: each worker runs as its own uid, confined (workerArgv).
 	useUIDs bool
+	// launcher is the setpriv that starts each worker: plain setpriv when
+	// this process is root, or the image's file-capable copy when it is not
+	// (HARNESS_WORKER_LAUNCHER), since a non-root process's capabilities do
+	// not survive execve.
+	launcher string
 	// refused, on the platform: workers cannot be confined, so none starts.
 	refused string
 	// fatal, on the platform: the proxy must not run at all.
 	fatal string
 }
 
-// decideWorkerMode reads the environment and this process's effective
-// capabilities. On the platform there is no switch that turns confinement
-// off: HARNESS_WORKER_UIDS is ignored, a missing setpriv is fatal, and
-// without the capabilities to change uid (whatever this process's own uid)
-// every worker is refused instead of started bare. Off the platform (a
-// laptop) the old rule stands: per-user uids only as root with setpriv, and
-// HARNESS_WORKER_UIDS=0 turns them off.
+// decideWorkerMode reads the environment and the capabilities that matter.
+// On the platform there is no switch that turns confinement off:
+// HARNESS_WORKER_UIDS is ignored, a missing launcher is fatal, and without
+// the capabilities to start a worker as its own uid with nothing left to it,
+// every worker is refused instead of started bare.
+//
+// Which capabilities, depends on this process's uid, because of how execve
+// treats them. As root (the old layout), the launcher is plain setpriv, which
+// inherits root's set, so this process must hold setuid, setgid and setpcap.
+// As harness-proxy (uid 9400, the layout for proxy-only egress), plain
+// setpriv would start with none, so the launcher must be the image's copy
+// that carries those three as file capabilities (fileCaps reads them); this
+// process holds only its own: chown, dac_override, fowner and kill.
+//
+// Off the platform (a laptop) the old rule stands: per-user uids only as
+// root with setpriv, and HARNESS_WORKER_UIDS=0 turns them off.
 func decideWorkerMode(getenv func(string) string, capEff func() (uint64, error),
-	lookPath func(string) (string, error), getuid func() int) workerMode {
+	lookPath func(string) (string, error), getuid func() int,
+	fileCaps func(string) (uint64, error)) workerMode {
 	platform := platformEnv(getenv)
-	_, setprivErr := lookPath("setpriv")
 	if !platform {
-		return workerMode{useUIDs: getenv("HARNESS_WORKER_UIDS") != "0" && getuid() == 0 && setprivErr == nil}
+		_, setprivErr := lookPath("setpriv")
+		return workerMode{useUIDs: getenv("HARNESS_WORKER_UIDS") != "0" && getuid() == 0 && setprivErr == nil, launcher: "setpriv"}
 	}
 	m := workerMode{platform: true}
-	if setprivErr != nil {
-		m.fatal = "setpriv is missing, so no worker could be confined; the image is broken"
+	root := getuid() == 0
+	name := "setpriv"
+	if !root {
+		name = getenv("HARNESS_WORKER_LAUNCHER")
+		if name == "" {
+			m.refused = "this process is not root and HARNESS_WORKER_LAUNCHER names no file-capable launcher, so a worker could not be given its own uid"
+			return m
+		}
+	}
+	path, err := lookPath(name)
+	if err != nil {
+		m.fatal = name + " is missing, so no worker could be confined; the image is broken"
 		return m
 	}
+	m.launcher = path
 	caps, err := capEff()
 	if err != nil {
 		m.refused = fmt.Sprintf("this process's capabilities cannot be read (%v)", err)
 		return m
 	}
-	var missing []string
-	for _, c := range []struct {
-		bit  uint
-		name string
-	}{{capSetuid, "CAP_SETUID"}, {capSetgid, "CAP_SETGID"}, {capSetpcap, "CAP_SETPCAP"}} {
-		if caps&(1<<c.bit) == 0 {
-			missing = append(missing, c.name)
-		}
+	need := proxyCaps
+	if root {
+		need = append(append([]capBit{}, launchCaps...), proxyCaps...)
 	}
-	if len(missing) > 0 {
-		m.refused = "this process lacks " + strings.Join(missing, ", ") + ", so a worker could not be given its own uid and an empty capability set"
+	if missing := missingCaps(caps, need); len(missing) > 0 {
+		m.refused = "this process lacks " + strings.Join(missing, ", ") + ", so a worker could not be started as its own uid and tended"
 		return m
+	}
+	if !root {
+		fc, err := fileCaps(path)
+		if err != nil {
+			m.refused = fmt.Sprintf("the launcher %s carries no usable file capabilities (%v)", path, err)
+			return m
+		}
+		if missing := missingCaps(fc, launchCaps); len(missing) > 0 {
+			m.refused = "the launcher " + path + " lacks " + strings.Join(missing, ", ") + ", so a worker could not be given its own uid and an empty capability set"
+			return m
+		}
 	}
 	m.useUIDs = true
 	return m
@@ -142,7 +201,11 @@ func workerArgv(w *Worker, prog []string, launcher string, mode workerMode) ([]s
 	if st, err := os.Stat(launcher); err != nil || st.IsDir() || (runtime.GOOS != "windows" && st.Mode()&0o111 == 0) {
 		return nil, fmt.Errorf("workers: the Landlock launcher %s is missing; the worker is not started unconfined", launcher)
 	}
-	argv := []string{"setpriv",
+	setpriv := mode.launcher
+	if setpriv == "" {
+		setpriv = "setpriv"
+	}
+	argv := []string{setpriv,
 		"--reuid=" + strconv.Itoa(w.UID), "--regid=" + strconv.Itoa(w.UID), "--clear-groups",
 		"--no-new-privs", "--inh-caps=-all", "--bounding-set=-all",
 		"--", launcher, "--ro", "/"}
