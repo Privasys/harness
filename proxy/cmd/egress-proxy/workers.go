@@ -809,6 +809,10 @@ func (m *WorkerManager) command(w *Worker) (*exec.Cmd, error) {
 	env["DSH_INGRESS_TOKEN"] = w.Ingress
 	env["DEEPSEEK_BASE_URL"] = "http://" + m.cfg.listenAddr + "/model/v1"
 	env["USER"] = "harness-" + w.Key
+	// dsh asks the system for the login shell when SHELL is unset, and a
+	// worker uid may have no passwd entry (the terminal failed with
+	// uv_os_get_passwd ENOENT).
+	env["SHELL"] = "/bin/bash"
 	// The governed fast path for the worker's shell: every child inherits
 	// these. Loopback and the enclave manager stay direct (the manager sits
 	// on the gateway IP, not loopback). Set here rather than inherited: the

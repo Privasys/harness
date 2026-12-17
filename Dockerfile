@@ -325,6 +325,14 @@ RUN corepack enable && corepack prepare pnpm@11.7.0 --activate \
  && apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git poppler-utils \
       python3 python3-openpyxl python3-docx python3-pypdf && rm -rf /var/lib/apt/lists/*
+# Names for the workers' uids (workers.go: 10000 for the public shell, then
+# one per signed-in holder). Without an entry, git refuses to commit ("unable
+# to look up current user in the passwd file") and Node's os.userInfo() fails
+# (the terminal: uv_os_get_passwd ENOENT). No password, no login shell, no home.
+RUN for i in $(seq 10000 10999); do \
+      echo "harness${i}:x:${i}:${i}:harness worker:/nonexistent:/usr/sbin/nologin" >> /etc/passwd; \
+      echo "harness${i}:x:${i}:" >> /etc/group; \
+    done
 # python3 and the libraries the office skill names (openpyxl, python-docx,
 # pypdf), from Debian's signed archive: the skill expects a Python, and
 # without one the agent rewrote a spreadsheet edit by hand in Node, at the
