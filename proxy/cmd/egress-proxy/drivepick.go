@@ -160,7 +160,7 @@ func registerDrivePickAPI(mux *http.ServeMux, p *drivePicker) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "only a file in your working files can be saved to Drive"})
 			return
 		}
-		name, size, code, err := p.saveFrom(r, sub, root, rel, in.Item)
+		name, size, code, err := p.saveFrom(r, sub, root, rel, in.Item, wk.UID)
 		if err != nil {
 			writeJSON(w, code, map[string]string{"error": err.Error()})
 			return
@@ -294,6 +294,10 @@ func (p *drivePicker) fetchInto(r *http.Request, sub string, root *os.Root, dir,
 		return "", 0, err
 	}
 	n, err := io.Copy(f, io.LimitReader(resp.Body, pickMaxBytes+1))
+	if err == nil && uid > 0 {
+		// The open file itself, not its path, goes to the worker's uid.
+		err = f.Chown(uid, uid)
+	}
 	cerr := f.Close()
 	if err == nil && n > pickMaxBytes {
 		err = errors.New("the file is larger than 100 MB")
@@ -307,9 +311,6 @@ func (p *drivePicker) fetchInto(r *http.Request, sub string, root *os.Root, dir,
 			return "", 0, err
 		}
 		return "", 0, errors.New("the file could not be copied")
-	}
-	if uid > 0 {
-		_ = root.Lchown(rel, uid, uid)
 	}
 	return rel, n, nil
 }
@@ -336,7 +337,15 @@ func createUnique(root *os.Root, dir, name string) (*os.File, string, error) {
 }
 
 // saveFrom streams one workspace file to Drive. Returns Drive's name for it.
-func (p *drivePicker) saveFrom(r *http.Request, sub string, root *os.Root, rel string, item capability.PickItem) (string, int64, int, error) {
+//
+// This process is more privileged than the worker, and it opens the file in
+// a directory the worker controls. os.Root stops a symlink out, but not a
+// hard link: a worker could link a file it cannot read (a secret of this
+// process, another holder's file) into its workspace and have it uploaded.
+// So the open file must be the worker's own and have no other name: its
+// owner is the worker's uid and its link count is 1. uid is 0 only off the
+// platform, where there is no worker uid to check against.
+func (p *drivePicker) saveFrom(r *http.Request, sub string, root *os.Root, rel string, item capability.PickItem, uid int) (string, int64, int, error) {
 	f, err := root.Open(rel)
 	if err != nil {
 		return "", 0, http.StatusNotFound, errors.New("the file is not in your working files")
@@ -345,6 +354,12 @@ func (p *drivePicker) saveFrom(r *http.Request, sub string, root *os.Root, rel s
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
 		return "", 0, http.StatusBadRequest, errors.New("only a regular file can be saved")
+	}
+	if uid > 0 {
+		owner, links, ok := fileOwnerLinks(st)
+		if !ok || owner != uid || links != 1 {
+			return "", 0, http.StatusForbidden, errors.New("only a file of your own working files, with no other name, can be saved")
+		}
 	}
 	if st.Size() > pickMaxBytes {
 		return "", 0, http.StatusRequestEntityTooLarge, errors.New("the file is larger than Drive accepts (100 MB)")
